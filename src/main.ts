@@ -2,6 +2,7 @@ import { App, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
 import zxcvbn from "zxcvbn";
 import { PassphraseSession, type PassphrasePrompt } from "./crypto";
 import { GitRepo, explainRemoteError } from "./git";
+import { createObsidianHttp } from "./http";
 import { HashIndex } from "./hashIndex";
 import { DebugLog } from "./log";
 import { describeError } from "./redact";
@@ -30,7 +31,8 @@ export default class ObsyncPlugin extends Plugin {
       () => this.settings.debugLogging,
       () => [this.settings.authToken]
     );
-    this.repo = new GitRepo(this.app.vault.adapter, () => this.settings);
+    // requestUrl, not browser fetch: see src/http.ts.
+    this.repo = new GitRepo(this.app.vault.adapter, () => this.settings, createObsidianHttp());
     this.index = new HashIndex(this.app.vault.adapter, DATA_DIR);
     this.session = new PassphraseSession(this);
     this.session.configure(this.repo.vaultKeyStore(), new ModalPassphrasePrompt(this.app));

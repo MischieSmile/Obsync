@@ -2,3 +2,7 @@ node_modules/
 main.js
 *.map
 .DS_Store
+
+# Local test vaults (junk vaults for the acceptance gate)
+tests/testa/
+tests/testb/

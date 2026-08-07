@@ -1,5 +1,6 @@
 import * as git from "isomorphic-git";
-import http from "isomorphic-git/http/web";
+import webHttp from "isomorphic-git/http/web";
+import type { HttpClient } from "isomorphic-git";
 import type { DataAdapter } from "obsidian";
 import { VAULT_KEY_PATH, type VaultKeyStore } from "./crypto";
 import { createGitFs } from "./fsAdapter";
@@ -31,7 +32,16 @@ export class GitRepo {
 
   private cachedBranch: string | null = null;
 
-  constructor(private adapter: DataAdapter, private getSettings: () => ObsyncSettings) {
+  /**
+   * `http` is injected because the plugin must use Obsidian's requestUrl (the browser
+   * fetch client is blocked by CORS inside Obsidian — see src/http.ts). Tests and the
+   * live-remote script run under Node, where the web client is fine.
+   */
+  constructor(
+    private adapter: DataAdapter,
+    private getSettings: () => ObsyncSettings,
+    private http: HttpClient = webHttp
+  ) {
     this.fs = createGitFs(adapter, SHADOW_DIR);
   }
 
@@ -46,7 +56,7 @@ export class GitRepo {
     const settings = this.getSettings();
     return {
       ...this.common,
-      http,
+      http: this.http,
       remote: REMOTE,
       onAuth: this.onAuth,
       ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),
@@ -70,7 +80,7 @@ export class GitRepo {
 
     try {
       const refs = await git.listServerRefs({
-        http,
+        http: this.http,
         url: settings.repoUrl,
         onAuth: this.onAuth,
         ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),
@@ -163,7 +173,7 @@ export class GitRepo {
     if (!settings.repoUrl) return false;
     try {
       const refs = await git.listServerRefs({
-        http,
+        http: this.http,
         url: settings.repoUrl,
         onAuth: this.onAuth,
         ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),

@@ -112,8 +112,19 @@ plaintext level using a **base snapshot**:
   works offline and under Obsidian's CSP. Do NOT switch to `openpgp/lightweight`,
   which lazy-loads that WASM over the network.
 - **isomorphic-git** for all git operations (clone/fetch/commit/push). No shelling
-  out to a git binary — it doesn't exist on mobile. HTTP client:
-  `isomorphic-git/http/web`. Auth via `onAuth` returning `{ username: token }`
+  out to a git binary — it doesn't exist on mobile. **HTTP client: Obsidian's
+  `requestUrl`, via `src/http.ts` — NOT `isomorphic-git/http/web`.** The web client
+  uses browser `fetch`; Obsidian's renderer enforces CORS and GitHub's git endpoints
+  send no CORS headers, so every request dies as `TypeError: Failed to fetch` before
+  leaving the app. **This affects DESKTOP as much as mobile** — an earlier version of
+  this file recorded it as a mobile-only risk, which was wrong and cost a failed
+  acceptance run. requestUrl runs outside the renderer's CORS enforcement and exists on
+  both platforms. `GitRepo` takes the client by injection so Node (tests and
+  `scripts/live-remote-check.mjs`) can still use the web client, which is why the live
+  remote check passed while the plugin could not connect at all.
+  Note `throw: false` on every requestUrl call: it throws on 4xx by default, which
+  would hide the 401 isomorphic-git retries with credentials and defeat
+  `explainRemoteError`. Auth via `onAuth` returning `{ username: token }`
   (GitHub fine-grained PAT, HTTPS remotes only). **Verified against real GitHub**: all
   three plausible auth shapes work — `{username: token}`,
   `{username: 'x-access-token', password: token}` and
@@ -146,8 +157,8 @@ plaintext level using a **base snapshot**:
   (`src/fsAdapter.ts`) over `app.vault.adapter` (DataAdapter) so isomorphic-git
   works identically on desktop and mobile. NEVER import node `fs`/`path`/`child_process`.
 - `manifest.json` has `isDesktopOnly: false`. Everything must run under Capacitor.
-- **Known risk**: on mobile, fetch to github.com may hit CORS. Provide an optional
-  `corsProxy` setting passed to isomorphic-git. Get desktop working first (M1).
+- The `corsProxy` setting is retained for exotic self-hosted remotes, but requestUrl
+  removes the CORS problem on both platforms, so it should not be needed for GitHub.
 
 ## Security rules (non-negotiable)
 

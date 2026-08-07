@@ -82,6 +82,11 @@ export class TFolder {
   constructor(public path = "") {}
 }
 
+/** Never called: tests inject their own request function. */
+export async function requestUrl(): Promise<never> {
+  throw new Error("requestUrl stub: inject a request function instead");
+}
+
 export function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+/g, "/");
 }
