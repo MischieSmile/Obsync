@@ -13,6 +13,8 @@ export interface ObsyncSettings {
   corsProxy: string;        // optional, for mobile (M3)
   /** Fallback only. The branch is normally resolved from the server's symbolic HEAD. */
   defaultBranch: string;
+  /** Verbose diagnostics to the developer console. Never logs note contents. */
+  debugLogging: boolean;
 }
 
 export const DEFAULT_SETTINGS: ObsyncSettings = {
@@ -21,6 +23,7 @@ export const DEFAULT_SETTINGS: ObsyncSettings = {
   excludedFolders: [], trashOnRemoteDelete: true,
   autoLockMinutes: 0, corsProxy: "",
   defaultBranch: "main",
+  debugLogging: false,
 };
 
 /** Parse a number field, falling back to the default rather than storing NaN. */
@@ -157,12 +160,29 @@ export class ObsyncSettingTab extends PluginSettingTab {
             await save();
           }));
 
+    new Setting(containerEl)
+      .setName("Debug logging")
+      .setDesc(
+        "Log each sync decision to the developer console (Ctrl+Shift+I). Records file " +
+        "paths, sizes and short hashes — never note contents or your passphrase."
+      )
+      .addToggle((t) =>
+        t.setValue(settings.debugLogging).onChange(async (v) => {
+          settings.debugLogging = v;
+          await save();
+        }));
+
     new Setting(containerEl).setName("Actions").setHeading();
 
     new Setting(containerEl)
       .setName("Sync now")
       .setDesc("Run a sync cycle immediately.")
       .addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.engine.requestSync("manual")));
+
+    new Setting(containerEl)
+      .setName("Copy debug log")
+      .setDesc("Copy the captured diagnostics to the clipboard, ready to paste into a report.")
+      .addButton((b) => b.setButtonText("Copy").onClick(() => this.plugin.copyDebugLog()));
 
     new Setting(containerEl)
       .setName("Lock")

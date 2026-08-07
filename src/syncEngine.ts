@@ -6,7 +6,8 @@ import {
   type VaultKey,
 } from "./crypto";
 import { explainRemoteError, type GitRepo } from "./git";
-import type { HashIndex } from "./hashIndex";
+import { shortHash, type DebugLog } from "./log";
+import { sha256Hex, type HashIndex } from "./hashIndex";
 import { conflictFileName, mergeNote } from "./merge";
 import { describeError } from "./redact";
 import type { ObsyncSettings } from "./settings";
@@ -30,6 +31,7 @@ export interface SyncEngineDeps {
   repo: GitRepo;
   index: HashIndex;
   vault: VaultIO;
+  log: DebugLog;
   getSettings(): ObsyncSettings;
   notify(message: string): void;
   registerInterval(id: number): void;
@@ -117,6 +119,7 @@ export class SyncEngine {
     try {
       await this.runCycle(reason);
     } catch (e) {
+      this.deps.log.failure("cycle.failed", e);
       this.deps.notify(`Obsync: sync failed — will retry. ${this.describe(e)}`);
     } finally {
       this.running = false;
@@ -148,16 +151,29 @@ export class SyncEngine {
       pushed: false,
     };
 
+    const log = this.deps.log;
+    if (!this.settings.repoUrl) {
+      if (reason === "manual") this.deps.notify("Obsync: set a repository URL in settings first.");
+      return outcome;
+    }
+
+    // A manual sync can be the very first thing that runs, so never assume startupSync
+    // already loaded the index — an empty index makes every note look changed.
+    await index.ensureLoaded();
+    log.event("cycle.start", { reason, device: this.settings.deviceName, indexed: index.paths().length });
+
     // Fetch BEFORE unlocking. The wrapped key lives in the remote tip, and a device
     // joining an existing vault has none locally yet — unlocking first would find no
     // blob, fall into "create" mode, and mint a SECOND master key nobody else has.
     await repo.ensureCloned();
     const { remoteOid } = await repo.fetchRemote();
+    log.event("cycle.fetched", { branch: await repo.branchName(), remote: shortHash(remoteOid) });
 
     // Only now can the passphrase be checked, by unwrapping the real key blob, still
     // BEFORE any decrypted bytes can reach the vault.
     const vaultKey = await session.ensureUnlocked();
     const localHead = await repo.headOid();
+    log.event("cycle.unlocked", { local: shortHash(localHead) });
 
     if (remoteOid && remoteOid !== localHead) {
       const applied = await this.integrateRemote(localHead, remoteOid, vaultKey, outcome);
@@ -174,10 +190,20 @@ export class SyncEngine {
     }]`;
     const commitOid = await repo.commitAll(message);
     outcome.committed = commitOid !== null;
+    log.event("cycle.commit", {
+      commit: shortHash(commitOid),
+      changed: changed.length,
+      deleted: deleted.length,
+    });
 
     if (commitOid !== null) {
       await repo.push();
       outcome.pushed = true;
+      log.event("cycle.pushed", { commit: shortHash(commitOid) });
+    } else {
+      // Nothing staged. If this happens when you DID edit something, the hash index
+      // or the file watcher is at fault, not git.
+      log.event("cycle.nothing-to-push");
     }
 
     // Step 5: only now is it safe to claim these are synced.
@@ -187,6 +213,13 @@ export class SyncEngine {
 
     this.dirty.clear();
     this.deleted.clear();
+    log.event("cycle.done", {
+      changed: outcome.changed,
+      deleted: outcome.deleted,
+      pulled: outcome.pulled,
+      conflicts: outcome.conflicts.length,
+      pushed: outcome.pushed,
+    });
 
     if (outcome.conflicts.length > 0) {
       this.deps.notify(
@@ -219,16 +252,20 @@ export class SyncEngine {
   ): Promise<number> {
     const { repo, index } = this.deps;
 
+    const log = this.deps.log;
     const base = localHead ? await repo.findMergeBase(localHead, remoteOid) : null;
     const changes = await repo.diffTrees(base, remoteOid);
     let applied = 0;
+    log.event("remote.changes", { base: shortHash(base), count: changes.length });
 
     for (const change of changes) {
       const notePath = toNotePath(change.path);
       if (!notePath || !this.isSyncable(notePath)) continue;
 
       if (change.type === "delete") {
-        if (await this.applyRemoteDeletion(notePath)) applied++;
+        const removed = await this.applyRemoteDeletion(notePath);
+        log.event("remote.delete", { path: notePath, applied: removed });
+        if (removed) applied++;
         continue;
       }
 
@@ -245,6 +282,7 @@ export class SyncEngine {
     // re-encrypted into the new working tree by stageLocalChanges.
     await repo.resetTo(remoteOid);
     await index.save();
+    log.event("remote.converged", { onto: shortHash(remoteOid), applied });
     return applied;
   }
 
@@ -258,6 +296,7 @@ export class SyncEngine {
 
     if (!(await vault.exists(notePath))) {
       await vault.write(notePath, remoteBytes);
+      this.deps.log.event("remote.apply", { path: notePath, decision: "new-locally" });
       return true;
     }
 
@@ -265,10 +304,14 @@ export class SyncEngine {
     if (!(await index.hasChanged(notePath, localBytes))) {
       // We haven't touched it since the last sync — the remote wins outright.
       await vault.write(notePath, remoteBytes);
+      this.deps.log.event("remote.apply", { path: notePath, decision: "remote-wins" });
       return true;
     }
 
-    if (sameBytes(localBytes, remoteBytes)) return false;
+    if (sameBytes(localBytes, remoteBytes)) {
+      this.deps.log.event("remote.apply", { path: notePath, decision: "identical" });
+      return false;
+    }
 
     // Both sides changed. Merge at the plaintext level; never write conflict markers.
     const baseText = await index.readBase(notePath);
@@ -276,9 +319,15 @@ export class SyncEngine {
       const merged = mergeNote(baseText, decoder.decode(localBytes), decoder.decode(remoteBytes));
       if (merged.ok) {
         await vault.write(notePath, encoder.encode(merged.merged));
+        this.deps.log.event("remote.apply", { path: notePath, decision: "merged" });
         return true;
       }
     }
+    this.deps.log.event("remote.apply", {
+      path: notePath,
+      decision: "conflict",
+      reason: baseText === null ? "no-base-snapshot" : "overlapping-edits",
+    });
 
     // No usable ancestor, or a genuine overlap: keep local, park remote alongside it.
     await this.writeConflictFile(notePath, remoteBytes, outcome);
@@ -334,19 +383,35 @@ export class SyncEngine {
     const present = (await vault.list()).filter((path) => this.isSyncable(path));
     const changed: { path: string; plaintext: Uint8Array }[] = [];
 
+    let unchanged = 0;
     for (const path of present) {
       const plaintext = await vault.read(path);
-      if (!(await index.hasChanged(path, plaintext))) continue;
+      if (!(await index.hasChanged(path, plaintext))) {
+        unchanged++;
+        continue;
+      }
       const ciphertext = await encryptBytes(plaintext, vaultKey);
       await repo.writeWorkingFile(path + CIPHER_SUFFIX, ciphertext);
       changed.push({ path, plaintext });
+      // A path here that you did NOT edit is a hash-index regression: `was` is the
+      // hash recorded at last sync, `now` is what the file hashes to today.
+      this.deps.log.event("local.changed", {
+        path,
+        was: shortHash(index.get(path)?.sha256),
+        now: shortHash(await sha256Hex(plaintext)),
+        bytes: plaintext.byteLength,
+      });
     }
 
     // A full scan also catches notes deleted while the plugin wasn't running, which
     // the in-memory dirty/deleted sets can't know about.
     const seen = new Set(present);
     const deleted = index.paths().filter((path) => !seen.has(path));
-    for (const path of deleted) await repo.deleteWorkingFile(path + CIPHER_SUFFIX);
+    for (const path of deleted) {
+      await repo.deleteWorkingFile(path + CIPHER_SUFFIX);
+      this.deps.log.event("local.deleted", { path });
+    }
+    this.deps.log.event("local.scan", { present: present.length, unchanged, changed: changed.length });
 
     return { changed, deleted };
   }

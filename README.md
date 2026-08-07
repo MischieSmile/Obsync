@@ -74,6 +74,13 @@ passphrase**, and sync. It will pull the vault down and decrypt it.
   information out of file names, or keep those notes in an excluded folder.
 - **Back up your vault independently.** This is work-in-progress software.
 
+## Reporting a problem
+
+Turn on **Settings → Obsync → Debug logging**, reproduce the problem, then run
+**Obsync: Copy debug log** from the command palette and paste the result into your
+report. The log records file paths, byte counts and short hashes — never note
+contents, your passphrase, or your access token.
+
 ## Troubleshooting
 
 **"Write access to repository not granted." (403)**

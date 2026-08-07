@@ -10,6 +10,7 @@ import {
 import { GitRepo } from "../src/git";
 import { HashIndex } from "../src/hashIndex";
 import { DEFAULT_SETTINGS, type ObsyncSettings } from "../src/settings";
+import { DebugLog } from "../src/log";
 import { SyncEngine, type VaultIO } from "../src/syncEngine";
 import { asDataAdapter, FakeAdapter } from "./fakeAdapter";
 
@@ -104,6 +105,7 @@ function newEngine() {
     repo,
     index,
     vault,
+    log: new DebugLog(() => false, () => []),
     getSettings: () => settings,
     notify: (m) => notices.push(m),
     registerInterval: () => {},
@@ -221,6 +223,33 @@ describe("local changes", () => {
     await expect(newEngine().runCycle("manual")).rejects.toThrow("network down");
     // Next launch must still see this note as needing a push.
     expect(await index.hasChanged("a.md", bytes("alpha"))).toBe(true);
+  });
+});
+
+describe("index loading", () => {
+  it("loads a persisted index on a manual sync that follows no startupSync", async () => {
+    vault.put("a.md", "alpha");
+    await newEngine().runCycle("manual");
+
+    // Simulate a fresh launch where startupSync never ran — no repo URL yet at
+    // layout-ready, or offline — and the user hits "Sync now" directly. A cycle that
+    // skipped loading the index would see an empty one and re-encrypt every note.
+    index = new HashIndex(asDataAdapter(fake), DATA_DIR);
+    const outcome = await newEngine().runCycle("manual");
+
+    expect(outcome.changed).toBe(0);
+    expect(outcome.committed).toBe(false);
+  });
+
+  it("does no work and warns when no repository is configured", async () => {
+    settings = { ...settings, repoUrl: "" };
+    vault.put("a.md", "alpha");
+
+    const outcome = await newEngine().runCycle("manual");
+
+    expect(outcome.committed).toBe(false);
+    expect(repo.pushes).toBe(0);
+    expect(notices.some((n) => n.includes("repository URL"))).toBe(true);
   });
 });
 

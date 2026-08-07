@@ -191,19 +191,23 @@ plaintext level using a **base snapshot**:
   plugin data dir as JSON + files).
 - `merge.ts` — diff3 wrapper + conflict-file writer.
 - `fsAdapter.ts` — DataAdapter → isomorphic-git fs interface.
+- `redact.ts` — strip tokens and URL userinfo from anything user-visible.
+- `log.ts` — opt-in diagnostics. **NEVER log note plaintext or key material**: paths,
+  byte counts and short hash prefixes only. A debug log still leaves the device.
 
 ## Settings surface
 
 repo URL • auth token • device name • debounce seconds (45) • interval minutes (5) •
 excluded folders • trash-on-remote-delete (on) • auto-lock minutes (0 = off) •
 cors proxy (blank) • default branch ("main", fallback for an empty repo only) •
-actions: Sync now, Lock, Change passphrase (re-wrap only, O(1)),
+debug logging (off) • actions: Copy debug log, Sync now, Lock, Change passphrase (re-wrap only, O(1)),
 Rekey vault (new master key + re-encrypt everything, compromise response), Compact
 history (squash all history to one commit + force-push, manual only, confirm dialog).
 
 ## Commands (command palette)
 
-`Obsync: Sync now` • `Obsync: Lock (forget passphrase)` • `Obsync: Compact history`
+`Obsync: Sync now` • `Obsync: Lock (forget passphrase)` • `Obsync: Compact history` •
+`Obsync: Copy debug log`
 
 ## v2 (TODO — DO NOT BUILD YET): "Connect with GitHub"
 

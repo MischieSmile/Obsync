@@ -3,6 +3,7 @@ import zxcvbn from "zxcvbn";
 import { PassphraseSession, type PassphrasePrompt } from "./crypto";
 import { GitRepo, explainRemoteError } from "./git";
 import { HashIndex } from "./hashIndex";
+import { DebugLog } from "./log";
 import { describeError } from "./redact";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
 import { SyncEngine, type VaultIO } from "./syncEngine";
@@ -19,10 +20,16 @@ export default class ObsyncPlugin extends Plugin {
   engine: SyncEngine;
   repo: GitRepo;
   index: HashIndex;
+  log: DebugLog;
 
   async onload() {
     await this.loadSettings();
 
+    // Secrets are read lazily so a token pasted later is still redacted.
+    this.log = new DebugLog(
+      () => this.settings.debugLogging,
+      () => [this.settings.authToken]
+    );
     this.repo = new GitRepo(this.app.vault.adapter, () => this.settings);
     this.index = new HashIndex(this.app.vault.adapter, DATA_DIR);
     this.session = new PassphraseSession(this);
@@ -33,6 +40,7 @@ export default class ObsyncPlugin extends Plugin {
       repo: this.repo,
       index: this.index,
       vault: new ObsidianVaultIO(this.app),
+      log: this.log,
       getSettings: () => this.settings,
       notify: (message) => new Notice(message),
       registerInterval: (id) => this.registerInterval(id),
@@ -50,6 +58,7 @@ export default class ObsyncPlugin extends Plugin {
       },
     });
     this.addCommand({ id: "compact-history", name: "Compact history", callback: () => this.compactHistory() });
+    this.addCommand({ id: "copy-debug-log", name: "Copy debug log", callback: () => this.copyDebugLog() });
 
     // Mark files dirty on modify/create/delete/rename -> debounce a sync.
     this.registerEvent(this.app.vault.on("modify", (f) => f instanceof TFile && this.engine.markDirty(f.path)));
@@ -59,19 +68,22 @@ export default class ObsyncPlugin extends Plugin {
 
     // Startup sequence: wait for layout, prompt passphrase, verify, initial sync.
     this.app.workspace.onLayoutReady(async () => {
-      if (!this.settings.repoUrl) {
+      if (this.settings.repoUrl) {
+        try {
+          await this.engine.startupSync(); // fetch -> unlock -> merge -> push leftovers
+        } catch (e) {
+          const advice = explainRemoteError(e);
+          new Notice(advice ? `Obsync: ${advice}` : "Obsync: working offline — will sync when possible.");
+          // Redacted: git errors quote the request URL, which carries the auth token.
+          console.error("Obsync startup sync failed:", describeError(e, [this.settings.authToken]));
+        }
+      } else {
         new Notice("Obsync: set a repository URL in settings to start syncing.");
-        return;
       }
-      try {
-        await this.engine.startupSync(); // fetch -> verify passphrase -> merge -> push leftovers
-      } catch (e) {
-        const advice = explainRemoteError(e);
-        new Notice(advice ? `Obsync: ${advice}` : "Obsync: working offline — will sync when possible.");
-        // Redacted: git errors quote the request URL, which carries the auth token.
-        console.error("Obsync startup sync failed:", describeError(e, [this.settings.authToken]));
-      }
-      this.engine.startScheduler(); // debounce + safety interval
+      // Always arm the scheduler. A first run is configured through the settings tab
+      // AFTER layout is ready, so returning early here left auto-sync dead until the
+      // next restart — the debounce would never fire and edits would sit unpushed.
+      this.engine.startScheduler();
     });
 
     // TODO(M3): also trigger sync on app resume/visibility change for mobile.
@@ -80,6 +92,16 @@ export default class ObsyncPlugin extends Plugin {
   async onunload() {
     // Best-effort fast push; must be safe to fail (leftovers push on next launch).
     this.engine?.tryQuickPushOnQuit();
+  }
+
+  async copyDebugLog() {
+    const contents = this.log.contents();
+    if (!contents) {
+      new Notice("Obsync: no debug log yet — enable Debug logging in settings, then sync.");
+      return;
+    }
+    await navigator.clipboard.writeText(contents);
+    new Notice(`Obsync: copied ${contents.split("\n").length} log lines to the clipboard.`);
   }
 
   private async compactHistory() {

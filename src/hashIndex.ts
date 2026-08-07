@@ -29,6 +29,7 @@ const decoder = new TextDecoder();
 
 export class HashIndex {
   private entries = new Map<string, IndexEntry>();
+  private loaded = false;
 
   constructor(private adapter: DataAdapter, private dataDir: string) {}
 
@@ -44,8 +45,18 @@ export class HashIndex {
     return `${this.baseDir}/${notePath}`;
   }
 
+  /**
+   * Load once. Every cycle calls this, because a manual sync can be the first thing
+   * that ever runs — a startup sync that never happened (no repo URL yet, or offline)
+   * would otherwise leave the index empty and make every note look changed.
+   */
+  async ensureLoaded(): Promise<void> {
+    if (!this.loaded) await this.load();
+  }
+
   /** Never throws: a missing or unparseable index just means "nothing is synced yet". */
   async load(): Promise<void> {
+    this.loaded = true;
     this.entries = new Map();
     try {
       const raw = await this.adapter.read(this.indexPath);
