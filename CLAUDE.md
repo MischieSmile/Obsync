@@ -589,6 +589,10 @@ rather than a measurement of it.
     against**: the key is then accepted unvalidated and a mistake surfaces later as a
     decryption failure. Stated rather than hidden — the alternative is refusing a correct
     key because the first sync has not happened yet.
+    **Offered at CREATION and retroactively.** The moment the vault key is minted the UI
+    offers the export, because until it exists the passphrase is the only way in; that
+    offer is consume-once, so declining it is final for the session and never nags.
+    Settings -> Recovery key remains available forever.
     After a recovery-key unlock the UI OFFERS (never forces) Change passphrase. That
     pairing is the whole feature: the complete forgot-my-passphrase recovery, O(1), with
     no note touched.
@@ -1101,11 +1105,13 @@ and renumbering G3 to G2 would silently reuse a label that meant something else.
        public repo publishes every note title. The README says to create a private repo
        but never says what goes wrong otherwise, and the plugin does not check the
        repo's visibility even though `GET /repos/:owner/:name` reports it.
-     - **The recovery key is never offered at vault creation.** The security rules
-       describe it as offered "at creation, and retroactively", but in practice it exists
-       only as a settings action and as the post-reset prompt. A user who sets a
-       passphrase and never opens settings has no recovery path at the one moment it is
-       cheapest to create.
+     - ~~**The recovery key is never offered at vault creation.**~~ **FIXED 2026-08-08.**
+       It existed only as a settings action and a post-reset prompt, so a user who set a
+       passphrase and never opened settings had no recovery path at the one moment it is
+       cheapest to create. `PassphraseSession.justMintedVaultKey()` is now true for the
+       single unlock that minted the key, and `main.ts` offers the export from the same
+       `onStatus` hook as the post-recovery offer. Consume-once, so "Not now" is final
+       for the session rather than nagging, and Settings -> Recovery key still works.
 
 **After the first release**
 

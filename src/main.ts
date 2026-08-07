@@ -66,6 +66,9 @@ export default class ObsyncPlugin extends Plugin {
         // prompting triggers at once. Wiring it to the individual sync call sites
         // instead is what left manual and resume without the offer — see the method.
         this.offerPassphraseAfterRecovery();
+        // Both offers are self-limiting, and they are mutually exclusive in practice:
+        // an unlock either MINTED the key or opened an existing one.
+        void this.offerRecoveryKeyAtCreation();
       },
     });
 
@@ -288,6 +291,45 @@ export default class ObsyncPlugin extends Plugin {
     } catch (e) {
       new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
     }
+  }
+
+  /**
+   * The vault key was just minted — offer to save a recovery key while it is free.
+   *
+   * Creation is the moment this matters most and costs least: until it happens the
+   * passphrase is the ONLY way into the vault, and a user who never opens settings has
+   * no recovery path at all. The security rules always specified the export as offered
+   * "at creation, and retroactively"; only the retroactive half was built, which the
+   * README validation caught.
+   *
+   * Offered, never forced, like every other step in this feature. `justMintedVaultKey`
+   * is consume-once, so declining is final for the session rather than nagging on the
+   * next sync, and the settings action stays available for good.
+   */
+  private async offerRecoveryKeyAtCreation() {
+    if (!this.session.justMintedVaultKey()) return;
+
+    const wants = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Save a recovery key?",
+          body: [
+            "Your vault key has just been created. A recovery key unlocks this vault " +
+              "WITHOUT the passphrase, and it is the only way back in if you forget it.",
+            "It takes a moment now. Later, the alternative is Reset encryption, which " +
+              "keeps only what this device can still read.",
+            "You can always get it afterwards from Settings → Obsync → Recovery key.",
+          ],
+          confirmText: "Show recovery key",
+          cancelText: "Not now",
+          destructive: false,
+        },
+        resolve
+      ).open();
+    });
+    if (!wants) return;
+    await this.showRecoveryKey();
   }
 
   /** Reveal the vault key once, formatted for writing down. Never persisted by us. */
@@ -652,7 +694,19 @@ class ConfirmModal extends Modal {
 
   constructor(
     app: App,
-    private options: { title: string; body: string[]; confirmText: string },
+    private options: {
+      title: string;
+      body: string[];
+      confirmText: string;
+      cancelText?: string;
+      /**
+       * Default true: the destructive actions this modal was built for (compact, reset)
+       * want the warning styling on Confirm and the CTA on Cancel, so the safe choice is
+       * the emphasised one. A prompt that OFFERS something safe needs that inverted, or
+       * the button styling argues against the action the dialog is recommending.
+       */
+      destructive?: boolean;
+    },
     private resolve: (confirmed: boolean) => void
   ) {
     super(app);
@@ -664,14 +718,16 @@ class ConfirmModal extends Modal {
     contentEl.createEl("h2", { text: this.options.title });
     for (const paragraph of this.options.body) contentEl.createEl("p", { text: paragraph });
 
+    const destructive = this.options.destructive !== false;
     new Setting(contentEl)
-      .addButton((b) =>
-        b
-          .setButtonText(this.options.confirmText)
-          .setWarning()
-          .onClick(() => this.finish(true))
-      )
-      .addButton((b) => b.setButtonText("Cancel").setCta().onClick(() => this.finish(false)));
+      .addButton((b) => {
+        b.setButtonText(this.options.confirmText).onClick(() => this.finish(true));
+        return destructive ? b.setWarning() : b.setCta();
+      })
+      .addButton((b) => {
+        b.setButtonText(this.options.cancelText ?? "Cancel").onClick(() => this.finish(false));
+        return destructive ? b.setCta() : b;
+      });
   }
 
   private finish(confirmed: boolean) {

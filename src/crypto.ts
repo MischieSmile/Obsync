@@ -198,6 +198,8 @@ export class PassphraseSession {
   private unlocking: Promise<VaultKey> | null = null;
   /** True when the current session was opened with a recovery key, not a passphrase. */
   private openedWithRecoveryKey = false;
+  /** Set for the one unlock that CREATED the vault key. See justMintedVaultKey(). */
+  private mintedThisUnlock = false;
 
   constructor(private plugin: ObsyncPlugin) {}
 
@@ -215,6 +217,23 @@ export class PassphraseSession {
    */
   wasOpenedWithRecoveryKey(): boolean {
     return this.openedWithRecoveryKey;
+  }
+
+  /**
+   * Did this unlock MINT the vault key, rather than open an existing one?
+   *
+   * Creation is the one moment a recovery key costs nothing to save and matters most:
+   * the passphrase is the only way in, and a user who never opens settings has no
+   * recovery path at all. The security rules always described the export as offered
+   * "at creation, and retroactively", but only the retroactive half existed.
+   *
+   * True for exactly one read, so the offer cannot reappear on later syncs and
+   * declining it is final for the session. The settings action remains the way back.
+   */
+  justMintedVaultKey(): boolean {
+    const minted = this.mintedThisUnlock;
+    this.mintedThisUnlock = false;
+    return minted;
   }
 
   isUnlocked(): boolean {
@@ -271,6 +290,7 @@ export class PassphraseSession {
         const key = generateMasterKey();
         await store.write(await wrapMasterKey(key, entered));
         this.key = key;
+        this.mintedThisUnlock = true;
         return key;
       }
 

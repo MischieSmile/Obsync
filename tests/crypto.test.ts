@@ -19,7 +19,7 @@ import {
 } from "../src/crypto";
 import * as openpgp from "openpgp";
 import { PNG_1X1, VALID_UTF8_BINARY, WITH_NULS, sameBytes, toHex } from "./binaryFixtures";
-import { formatRecoveryKey } from "../src/recoveryKey";
+import { formatRecoveryKey, parseRecoveryKey } from "../src/recoveryKey";
 import type { CiphertextProbe } from "../src/crypto";
 
 const PASSPHRASE = "correct horse battery staple zebra";
@@ -182,6 +182,64 @@ describe("PassphraseSession", () => {
     expect(unlocked.data.byteLength).toBe(MASTER_KEY_BYTES);
     // The published blob must unwrap to exactly the key we're now using.
     expect((await unwrapMasterKey(current()!, PASSPHRASE)).data).toEqual(unlocked.data);
+  }, 30_000);
+
+  /**
+   * Creation is the one moment a recovery key is free to save and matters most: until
+   * it exists the passphrase is the ONLY way in, and a user who never opens settings
+   * has no recovery path at all. The security rules always specified the export as
+   * offered "at creation, and retroactively"; only the retroactive half was built,
+   * which the fresh-install README validation caught (2026-08-08).
+   *
+   * The flag is consume-once so that declining is final for the session rather than
+   * nagging on every later sync. `main.ts` reads it from the single `onStatus` hook.
+   */
+  it("reports that the vault key was just minted, so creation can offer the export", async () => {
+    const { store } = fakeStore(null);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = newSession(store, prompt);
+
+    await session.ensureUnlocked();
+
+    expect(session.justMintedVaultKey()).toBe(true);
+  }, 30_000);
+
+  it("reports it only ONCE, so declining the offer does not re-prompt", async () => {
+    const { store } = fakeStore(null);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = newSession(store, prompt);
+    await session.ensureUnlocked();
+
+    expect(session.justMintedVaultKey()).toBe(true);
+    expect(session.justMintedVaultKey(), "a second status change must not re-offer").toBe(false);
+    expect(session.justMintedVaultKey()).toBe(false);
+  }, 30_000);
+
+  it("does NOT report it when opening a vault that already has a key", async () => {
+    // Otherwise every device joining an existing vault would be offered a "new" key.
+    const { store } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = newSession(store, prompt);
+
+    await session.ensureUnlocked();
+
+    expect(session.justMintedVaultKey()).toBe(false);
+  }, 30_000);
+
+  it("still exposes the key afterwards, so the settings action keeps working", async () => {
+    // Declining the offer must cost the user nothing permanent: Settings -> Recovery
+    // key derives the same string from the in-memory key, on demand, forever.
+    const { store } = fakeStore(null);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = newSession(store, prompt);
+    const minted = await session.ensureUnlocked();
+
+    session.justMintedVaultKey(); // "Not now"
+
+    const formatted = await formatRecoveryKey(session.get().data);
+    const parsed = await parseRecoveryKey(formatted);
+    expect(parsed.kind).toBe("ok");
+    if (parsed.kind === "ok") expect(parsed.key).toEqual(minted.data);
   }, 30_000);
 
   it("unwraps the existing key without republishing it", async () => {
