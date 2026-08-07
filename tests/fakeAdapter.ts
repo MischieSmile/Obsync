@@ -12,6 +12,18 @@ export class FakeAdapter {
   private files = new Map<string, { data: Uint8Array; ctime: number; mtime: number }>();
   private folders = new Set<string>([""]);
   private clock = 1_700_000_000_000;
+  private unreadable = new Set<string>();
+  private undeletable = new Set<string>();
+
+  /** Simulate a snapshot that exists but can't be read (permissions, sync conflict). */
+  breakRead(path: string): void {
+    this.unreadable.add(path);
+  }
+
+  /** Simulate a file that refuses to delete. */
+  breakRemove(path: string): void {
+    this.undeletable.add(path);
+  }
 
   private parentOf(path: string): string {
     const slash = path.lastIndexOf("/");
@@ -55,6 +67,7 @@ export class FakeAdapter {
   }
 
   private async readBinaryBytes(path: string): Promise<Uint8Array> {
+    if (this.unreadable.has(path)) throw new Error(`EACCES: permission denied '${path}'`);
     const file = this.files.get(path);
     if (!file) throw new Error(`ENOENT: no such file '${path}'`);
     return file.data;
@@ -76,6 +89,7 @@ export class FakeAdapter {
   }
 
   async remove(path: string): Promise<void> {
+    if (this.undeletable.has(path)) throw new Error(`EACCES: permission denied '${path}'`);
     if (!this.files.delete(path)) throw new Error(`ENOENT: no such file '${path}'`);
   }
 

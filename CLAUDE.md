@@ -40,7 +40,16 @@ plaintext level using a **base snapshot**:
 
 - Alongside the hash index, keep the last-synced plaintext of every note locally
   (`baseDir`, inside the plugin data dir). Local disk already holds the plaintext
-  vault, so this leaks nothing new.
+  vault, so this leaks nothing new. Snapshots are **full plaintext**, and `baseDir`
+  is a **disposable cache**: a missing or unreadable base is never an error. It
+  degrades to the conflict-file path (keep local, write remote alongside) — never
+  block a sync, never destroy a note. Losing the whole cache costs conflict files on
+  the next divergent sync, nothing more.
+- `readBase()` is async because of a possible v2: instead of storing plaintext, record
+  the last-synced blob OID per note and reconstruct the base on demand by reading that
+  blob from the shadow repo and decrypting it. That halves plaintext-at-rest and makes
+  the cache self-healing, at the cost of a decrypt (~70 ms) per conflicted note. The
+  async signature keeps that swap a drop-in. Do not build it now.
 - On conflict (same note changed locally and remotely): decrypt the remote blob,
   then run a **diff3 three-way merge** (base, local, remote) with the `node-diff3`
   package.
