@@ -142,19 +142,35 @@ export class GitRepo {
     }
   }
 
-  /** Fetch origin/BRANCH. Resolves null when the remote exists but has no commits. */
-  async fetchRemote(): Promise<{ remoteOid: string | null; remoteMoved: boolean }> {
+  /**
+   * Fetch origin/<branch>. Resolves null when the remote exists but has no commits.
+   *
+   * `emptyRemoteCaught` reports whether the isEmptyRemote() catch below actually
+   * fired, as opposed to fetch simply succeeding against a server that advertises no
+   * refs. Both yield remoteOid: null, so without this the two are indistinguishable
+   * and it is impossible to tell whether that heuristic is load-bearing or dead code
+   * on the first-run path. scripts/live-remote-check.mjs reports it.
+   */
+  async fetchRemote(): Promise<{
+    remoteOid: string | null;
+    remoteMoved: boolean;
+    emptyRemoteCaught: boolean;
+  }> {
     const branch = await this.branchName();
     const before = await this.remoteTrackingOid();
     try {
       await git.fetch({ ...this.network, ref: branch, singleBranch: true, tags: false });
     } catch (e) {
       // An empty remote has no refs to advertise. Not an error on first run.
-      if (isEmptyRemote(e)) return { remoteOid: null, remoteMoved: false };
+      if (isEmptyRemote(e)) return { remoteOid: null, remoteMoved: false, emptyRemoteCaught: true };
       throw e;
     }
     const after = await this.remoteTrackingOid();
-    return { remoteOid: after, remoteMoved: after !== null && after !== before };
+    return {
+      remoteOid: after,
+      remoteMoved: after !== null && after !== before,
+      emptyRemoteCaught: false,
+    };
   }
 
   /** oid of refs/remotes/origin/BRANCH, or null before the first successful fetch. */

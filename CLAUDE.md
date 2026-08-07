@@ -195,6 +195,43 @@ history (squash all history to one commit + force-push, manual only, confirm dia
 
 `Obsync: Sync now` • `Obsync: Lock (forget passphrase)` • `Obsync: Compact history`
 
+## v2 (TODO — DO NOT BUILD YET): "Connect with GitHub"
+
+A one-click onboarding path to replace hand-made tokens. **Specification only. The
+PAT flow stays primary and always-available.**
+
+**Flow**
+1. **OAuth Device Flow.** The plugin shows a short user code and opens
+   `github.com/login/device`; the user types the code there and the plugin polls the
+   token endpoint until it is authorised. Device Flow is chosen because it needs
+   **no client secret and no redirect server** — nothing an open-source desktop and
+   mobile plugin can keep private anyway. Ship only the **public client ID**.
+2. **Auto-create the vault repo.** One `POST /user/repos` with `private: true`, then
+   fill in the repo URL setting automatically. The user never touches GitHub's UI.
+
+**The downside, which must be stated honestly and prominently.** Classic OAuth
+`repo` scope grants access to **ALL of the user's repositories, public and private** —
+strictly broader than a fine-grained PAT scoped to a single repo. There is no
+per-repository narrowing available in this flow. The consent screen must say this in
+one plain sentence before the user authorises anything, and must link to the PAT
+alternative for tighter scoping. Do not bury it, and do not phrase it as boilerplate:
+a user choosing convenience should know exactly what they traded for it.
+
+**Better-scoped variant to evaluate first: a GitHub App.** Per-repository install
+permissions, Device Flow is supported, and non-expiring user tokens are possible. Two
+costs: repo creation is awkward (an App acts through an installation, so creating a
+repo and then having the App installed on it is a clumsy sequence), and users must
+trust a registered app identity we control rather than a token they minted themselves.
+Evaluate this before committing to classic OAuth.
+
+**Mobile caveat.** GitHub's token endpoint may need the **M3 `corsProxy`** setting,
+same as the git endpoints. Do not assume the browser-side POST works under Capacitor.
+
+**Why PAT remains primary.** It is the only path that works with **Gitea, Forgejo and
+any other self-hosted remote** — none of which have GitHub's device flow or our client
+ID. It also lets a user grant exactly one repository. "Connect with GitHub" is an
+onboarding convenience layered on top, never a replacement.
+
 ## Milestones — build in this order
 
 1. **M1 Desktop happy path**: passphrase modal + wrapped master key, encrypt/decrypt,

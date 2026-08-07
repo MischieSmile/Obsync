@@ -230,13 +230,23 @@ async function run() {
   const deviceA = makeRepo(mod, join(scratch, "deviceA"), settings);
   try {
     await deviceA.ensureCloned();
-    const { remoteOid } = await deviceA.fetchRemote();
+    const { remoteOid, emptyRemoteCaught } = await deviceA.fetchRemote();
     if (remoteOid === null) {
       ok("fetch handled a remote with no commits", "remoteOid = null");
+      line();
+      if (emptyRemoteCaught) {
+        line("  VERDICT: isEmptyRemote() FIRED — git.fetch threw and the heuristic caught it.");
+        line("  => keep it, the regex is load-bearing on the first-run path.");
+      } else {
+        line("  VERDICT: isEmptyRemote() did NOT fire — git.fetch succeeded against a");
+        line("  ref-less server and remoteTrackingOid() returned null on its own.");
+        line("  => the try/catch is dead code for the empty-repo case; delete it.");
+      }
     } else {
       ok("fetch found existing commits", `remoteOid = ${remoteOid.slice(0, 8)}`);
-      info("NOTE: repo is not empty, so the empty-repo path was not exercised.");
-      info("Run with --cleanup first for a true empty-repo test.");
+      info("NOTE: repo is not empty, so the empty-repo path was NOT exercised and the");
+      info("isEmptyRemote() verdict is unavailable. That path needs a repo with no");
+      info("commits at all — --cleanup cannot produce one (see CLAUDE.md).");
     }
     info(`branchName() resolved: "${await deviceA.branchName()}"`);
   } catch (e) {
