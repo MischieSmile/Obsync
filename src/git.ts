@@ -306,6 +306,15 @@ export class GitRepo {
     return this.adapter.exists(`${SHADOW_DIR}/${path}`);
   }
 
+  /** Every path tracked at HEAD. Empty when there are no commits. */
+  async listTrackedFiles(ref = "HEAD"): Promise<string[]> {
+    try {
+      return await git.listFiles({ ...this.common, ref });
+    } catch {
+      return [];
+    }
+  }
+
   /**
    * Stage every difference between the working tree and HEAD, then make ONE commit.
    * Returns null when there was nothing to commit.
@@ -335,16 +344,6 @@ export class GitRepo {
   async push(force = false): Promise<void> {
     const result = await git.push({ ...this.network, ref: await this.branchName(), force });
     if (result.error) throw new Error(`Push rejected: ${result.error}`);
-  }
-
-  /**
-   * Delete the synced branch on the remote. Not used by the plugin; it exists so
-   * scripts/live-remote-check.mjs can reset the test repo between runs without
-   * reimplementing the fs adapter.
-   */
-  async deleteRemoteBranch(): Promise<void> {
-    const result = await git.push({ ...this.network, ref: await this.branchName(), delete: true });
-    if (result.error) throw new Error(`Delete rejected: ${result.error}`);
   }
 
   /** M4. Squash all history into a single commit and force-push. */

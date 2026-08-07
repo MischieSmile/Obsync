@@ -244,15 +244,17 @@ async function run() {
     info("^ paste this: the regex in git.ts needs to match this error exactly.");
   }
 
-  // ---- 4. First push.
-  heading("4. First push (creates the branch)");
+  // ---- 4. Push. Converge onto the remote first, exactly as the sync cycle does,
+  // so this works whether or not the repo already has commits.
+  heading("4. Push (creates the branch when the repo is empty)");
   let firstOid = null;
   try {
+    await deviceA.fastForwardIfPossible();
     await deviceA.writeWorkingFile(".vault-key.gpg", PASSPHRASE_FREE_BLOB());
     await deviceA.writeWorkingFile("Notes/live-check.md.gpg", PASSPHRASE_FREE_BLOB());
     firstOid = await deviceA.commitAll("live-check: first push");
     await deviceA.push();
-    ok("push to a repo with no commits", `commit ${String(firstOid).slice(0, 8)}`);
+    ok("push", `commit ${String(firstOid).slice(0, 8)}`);
   } catch (e) {
     fail("first push", e);
     return finish(scratch, KEEP);
@@ -317,17 +319,30 @@ async function run() {
 }
 
 async function cleanup(mod, scratch, settings, branch) {
-  heading("Cleanup: deleting the remote branch");
+  heading("Cleanup: resetting the remote to an empty tree");
   const repo = makeRepo(mod, join(scratch, "cleanup"), settings);
   try {
     await repo.ensureCloned();
-    const target = branch ?? (await repo.branchName());
-    await repo.deleteRemoteBranch();
-    ok("remote branch deleted", target);
-    info("The repository is empty again; re-run without --cleanup for a fresh test.");
+    const { remoteOid } = await repo.fetchRemote();
+    if (!remoteOid) {
+      ok("nothing to clean", "remote has no commits");
+      return;
+    }
+    await repo.fastForwardIfPossible();
+
+    // A git server refuses to delete the branch its HEAD points at, so the remote
+    // cannot be returned to "no commits". Emptying the tree is the next best thing
+    // and is what makes the script rerunnable.
+    for (const path of await repo.listTrackedFiles()) await repo.deleteWorkingFile(path);
+    const oid = await repo.commitAll("live-check: reset");
+    await repo.push(true);
+
+    ok("remote reset to an empty tree", oid ? `commit ${oid.slice(0, 8)}` : "already empty");
+    info(`branch "${branch ?? (await repo.branchName())}" still exists, with no files in it.`);
+    info("The step-3 empty-repo path only ever happens once per repository.");
+    info("To exercise it again, delete and recreate the repository.");
   } catch (e) {
     fail("cleanup", e);
-    info("If this failed, delete the branch by hand in the repository settings.");
   }
 }
 

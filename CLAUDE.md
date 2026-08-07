@@ -114,16 +114,23 @@ plaintext level using a **base snapshot**:
 - **isomorphic-git** for all git operations (clone/fetch/commit/push). No shelling
   out to a git binary — it doesn't exist on mobile. HTTP client:
   `isomorphic-git/http/web`. Auth via `onAuth` returning `{ username: token }`
-  (GitHub fine-grained PAT, HTTPS remotes only). **The exact auth shape is verified
-  by `scripts/live-remote-check.mjs`, which probes all three plausible forms** —
-  `{username: token}`, `{username: 'x-access-token', password: token}` and
-  `{username: token, password: 'x-oauth-basic'}` — against a read-only ref listing.
-  Hardcode whichever the server accepts.
+  (GitHub fine-grained PAT, HTTPS remotes only). **Verified against real GitHub**: all
+  three plausible auth shapes work — `{username: token}`,
+  `{username: 'x-access-token', password: token}` and
+  `{username: token, password: 'x-oauth-basic'}` — so the shape above stays. The probe
+  remains in `scripts/live-remote-check.mjs` for other hosts.
+  A **403 "Write access to repository not granted." means no access at all**, not
+  specifically missing write: GitHub returns it even for read (`git-upload-pack`) when
+  the token cannot see the repo. The honest signal is REST `GET /repos/:owner/:name`
+  returning 404. Do not send users chasing write permissions on a 403.
 - **Never hardcode the branch.** It is resolved from the server's symbolic HEAD via
   `listServerRefs({ symrefs: true })` and cached per session. A repo whose default is
   `master` would otherwise sync into a branch nobody looks at. The `defaultBranch`
   setting is a fallback **only** for a repo with no commits, and a failed lookup is
   never cached, so a device that first ran offline still resolves the real name later.
+  **Verified**: an empty GitHub repo advertises ZERO refs — no HEAD, no symref — so the
+  fallback is genuinely load-bearing on first run and is not merely defensive. Once the
+  repo has any commit, `HEAD -> refs/heads/main` is advertised and resolution takes over.
 - **node-diff3** for three-way merge.
 - **Obsidian API only for file I/O**: implement an `fs`-shaped adapter
   (`src/fsAdapter.ts`) over `app.vault.adapter` (DataAdapter) so isomorphic-git
@@ -226,8 +233,14 @@ DataAdapter, so the shipping fs adapter, branch resolution, commit and push path
 what run. It probes the three auth shapes, prints the server's symref HEAD, and
 exercises: empty-remote fetch (capturing the error shape `isEmptyRemote()` must
 match), first push to a repo with no commits, a second device fetching, and
-non-fast-forward rejection plus recovery. `--cleanup` deletes the remote branch so it
-is rerunnable. All output is redacted and safe to paste.
+non-fast-forward rejection plus recovery. All output is redacted and safe to paste.
+
+`--cleanup` resets the remote to an **empty tree**, not to "no commits": a git server
+refuses to delete the branch its HEAD points at ("refusing to delete the current
+branch"), so a repository can never be returned to truly-empty over the wire. The
+scenarios therefore converge onto the remote before pushing, exactly as the sync cycle
+does, which is what makes the script rerunnable. **The empty-repo path in step 3 can
+only ever run once per repository** — to exercise it again, delete and recreate the repo.
 
 Bundling notes, both learned the hard way: mark dependencies `packages: "external"`
 (bundling CJS deps into ESM turns their internal `require()` into a throwing shim),
