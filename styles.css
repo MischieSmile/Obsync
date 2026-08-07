@@ -6,3 +6,6 @@
 .obsync-passphrase-modal .obsync-error { color: var(--text-error); }
 .obsync-strength { color: var(--text-muted); font-size: var(--font-ui-small); }
 .obsync-strength.obsync-strength-ok { color: var(--text-success); }
+
+.obsync-status { cursor: pointer; }
+.obsync-status.obsync-status-error { color: var(--text-error); }

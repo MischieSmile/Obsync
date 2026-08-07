@@ -6,3 +6,4 @@ main.js
 # Local test vaults (junk vaults for the acceptance gate)
 tests/testa/
 tests/testb/
+dist/

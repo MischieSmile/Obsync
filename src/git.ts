@@ -335,6 +335,20 @@ export class GitRepo {
     return this.adapter.exists(`${SHADOW_DIR}/${path}`);
   }
 
+  /**
+   * Author name of a commit, which is the device name that made it — we set
+   * author.name from settings.deviceName. Used to label conflict files with the
+   * device the incoming version actually came from.
+   */
+  async commitAuthorName(oid: string): Promise<string | null> {
+    try {
+      const { commit } = await git.readCommit({ ...this.common, oid });
+      return commit.author?.name || null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Every path tracked at HEAD. Empty when there are no commits. */
   async listTrackedFiles(ref = "HEAD"): Promise<string[]> {
     try {

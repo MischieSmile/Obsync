@@ -11,7 +11,7 @@ import { GitRepo } from "../src/git";
 import { HashIndex } from "../src/hashIndex";
 import { DEFAULT_SETTINGS, type ObsyncSettings } from "../src/settings";
 import { DebugLog } from "../src/log";
-import { SyncEngine, type VaultIO } from "../src/syncEngine";
+import { SyncEngine, type SyncStatus, type VaultIO } from "../src/syncEngine";
 import { asDataAdapter, FakeAdapter } from "./fakeAdapter";
 
 const DATA_DIR = ".obsidian/plugins/obsync";
@@ -391,6 +391,78 @@ describe("integrating remote changes", () => {
     await newEngine().runCycle("manual");
 
     expect(vault.text("note.md")).toBe("typed while syncing\n");
+  });
+});
+
+describe("conflict attribution", () => {
+  it("names the conflict file after the device the content came from", async () => {
+    vault.put("note.md", "title: draft\n");
+    await newEngine().runCycle("manual");
+    const base = (await repo.headOid())!;
+
+    // The remote commit is authored by the other device.
+    settings = { ...settings, deviceName: "phone" };
+    repo.remote = await makeRemoteCommit({ "note.md": "title: from the phone\n" }, base);
+    settings = { ...settings, deviceName: "laptop" };
+    vault.put("note.md", "title: from the laptop\n");
+
+    await newEngine().runCycle("manual");
+
+    const conflict = [...vault.files.keys()].find((p) => p.includes("conflict from"));
+    expect(conflict).toBeDefined();
+    // The file holds the phone's text, so it must say phone — naming it after the
+    // local device states the opposite of the truth.
+    expect(conflict).toContain("conflict from phone");
+    expect(vault.text(conflict!)).toBe("title: from the phone\n");
+    expect(vault.text("note.md")).toBe("title: from the laptop\n");
+  });
+});
+
+describe("status", () => {
+  it("reports syncing then synced", async () => {
+    const seen: string[] = [];
+    vault.put("a.md", "alpha");
+    const session = new PassphraseSession({} as never);
+    session.configure({ read: async () => wrappedKey, write: async () => {} }, { ask: async () => PASSPHRASE });
+    const engine = new SyncEngine({
+      session, repo, index, vault,
+      log: new DebugLog(() => false, () => []),
+      getSettings: () => settings,
+      notify: (m) => notices.push(m),
+      registerInterval: () => {},
+      onStatus: (s) => seen.push(s.kind),
+    });
+
+    await engine.requestSync("manual");
+
+    expect(seen).toEqual(["syncing", "synced"]);
+    expect(engine.currentStatus()).toMatchObject({ kind: "synced", changed: 1 });
+  });
+
+  it("reports an error without the token in the message", async () => {
+    const seen: SyncStatus[] = [];
+    settings = { ...settings, authToken: "github_pat_SECRETVALUE123456" };
+    vault.put("a.md", "alpha");
+    repo.push = async () => {
+      throw new Error(`push to https://${settings.authToken}@github.com/x.git failed`);
+    };
+    const session = new PassphraseSession({} as never);
+    session.configure({ read: async () => wrappedKey, write: async () => {} }, { ask: async () => PASSPHRASE });
+    const engine = new SyncEngine({
+      session, repo, index, vault,
+      log: new DebugLog(() => false, () => []),
+      getSettings: () => settings,
+      notify: (m) => notices.push(m),
+      registerInterval: () => {},
+      onStatus: (s) => seen.push(s),
+    });
+
+    await engine.requestSync("manual");
+
+    const error = seen.find((s) => s.kind === "error");
+    expect(error).toBeDefined();
+    // The status bar tooltip is user-visible, so it must be redacted too.
+    expect(JSON.stringify(error)).not.toContain("SECRETVALUE");
   });
 });
 

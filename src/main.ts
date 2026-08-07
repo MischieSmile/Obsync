@@ -7,7 +7,7 @@ import { HashIndex } from "./hashIndex";
 import { DebugLog } from "./log";
 import { describeError } from "./redact";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
-import { SyncEngine, type VaultIO } from "./syncEngine";
+import { SyncEngine, type SyncStatus, type VaultIO } from "./syncEngine";
 
 /** Plugin data lives here; the shadow repo is a subdirectory of it. */
 const DATA_DIR = ".obsidian/plugins/obsync";
@@ -22,6 +22,8 @@ export default class ObsyncPlugin extends Plugin {
   repo: GitRepo;
   index: HashIndex;
   log: DebugLog;
+  private statusBar: HTMLElement | null = null;
+  private status: SyncStatus = { kind: "idle" };
 
   async onload() {
     await this.loadSettings();
@@ -46,7 +48,19 @@ export default class ObsyncPlugin extends Plugin {
       getSettings: () => this.settings,
       notify: (message) => new Notice(message),
       registerInterval: (id) => this.registerInterval(id),
+      onStatus: (status) => this.renderStatus(status),
     });
+
+    // Sync without opening settings, and see at a glance whether work is pending —
+    // which is what gives you confidence to quit.
+    this.addRibbonIcon("refresh-cw", "Obsync: sync now", () => this.engine.requestSync("manual"));
+
+    this.statusBar = this.addStatusBarItem();
+    this.statusBar.addClass("obsync-status");
+    this.statusBar.addEventListener("click", () => this.engine.requestSync("manual"));
+    this.renderStatus({ kind: "idle" });
+    // "synced 2m ago" goes stale on its own, so repaint periodically.
+    this.registerInterval(window.setInterval(() => this.renderStatus(this.status), 30_000));
 
     this.addSettingTab(new ObsyncSettingTab(this.app, this));
 
@@ -94,6 +108,37 @@ export default class ObsyncPlugin extends Plugin {
   async onunload() {
     // Best-effort fast push; must be safe to fail (leftovers push on next launch).
     this.engine?.tryQuickPushOnQuit();
+  }
+
+  private renderStatus(status: SyncStatus) {
+    this.status = status;
+    const el = this.statusBar;
+    if (!el) return;
+
+    el.removeClass("obsync-status-error");
+    switch (status.kind) {
+      case "syncing":
+        el.setText("Obsync: syncing…");
+        el.setAttr("aria-label", "Obsync is syncing. Click to sync now.");
+        break;
+      case "synced": {
+        const summary =
+          status.changed === 0 && status.deleted === 0
+            ? "up to date"
+            : `${status.changed} changed, ${status.deleted} deleted`;
+        el.setText(`Obsync: ${describeAge(status.at)}`);
+        el.setAttr("aria-label", `Last sync: ${summary}. Click to sync now.`);
+        break;
+      }
+      case "error":
+        el.addClass("obsync-status-error");
+        el.setText("Obsync: sync failed");
+        el.setAttr("aria-label", `${status.message} Click to retry.`);
+        break;
+      default:
+        el.setText("Obsync: idle");
+        el.setAttr("aria-label", "Click to sync now.");
+    }
   }
 
   async copyDebugLog() {
@@ -291,4 +336,13 @@ class PassphraseModal extends Modal {
     this.value = "";
     this.confirmValue = "";
   }
+}
+
+/** "synced just now" / "synced 4m ago" — precise enough to trust before quitting. */
+function describeAge(at: number): string {
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (seconds < 45) return "synced just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `synced ${minutes}m ago`;
+  return `synced ${Math.round(minutes / 60)}h ago`;
 }

@@ -35,6 +35,8 @@ export interface SyncEngineDeps {
   getSettings(): ObsyncSettings;
   notify(message: string): void;
   registerInterval(id: number): void;
+  /** Optional: the status bar subscribes to this. */
+  onStatus?(status: SyncStatus): void;
 }
 
 export interface SyncOutcome {
@@ -47,6 +49,13 @@ export interface SyncOutcome {
 }
 
 export type SyncReason = "manual" | "debounce" | "interval" | "startup" | "quit";
+
+/** Drives the status bar. */
+export type SyncStatus =
+  | { kind: "idle" }
+  | { kind: "syncing" }
+  | { kind: "synced"; at: number; changed: number; deleted: number }
+  | { kind: "error"; message: string };
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -72,11 +81,21 @@ export class SyncEngine {
   private running = false;
   private queued = false;
   private debounceTimer: number | null = null;
+  private status: SyncStatus = { kind: "idle" };
 
   constructor(private deps: SyncEngineDeps) {}
 
   private get settings(): ObsyncSettings {
     return this.deps.getSettings();
+  }
+
+  currentStatus(): SyncStatus {
+    return this.status;
+  }
+
+  private setStatus(status: SyncStatus) {
+    this.status = status;
+    this.deps.onStatus?.(status);
   }
 
   markDirty(path: string) {
@@ -116,11 +135,20 @@ export class SyncEngine {
       return;
     }
     this.running = true;
+    this.setStatus({ kind: "syncing" });
     try {
-      await this.runCycle(reason);
+      const outcome = await this.runCycle(reason);
+      this.setStatus({
+        kind: "synced",
+        at: Date.now(),
+        changed: outcome.changed,
+        deleted: outcome.deleted,
+      });
     } catch (e) {
       this.deps.log.failure("cycle.failed", e);
-      this.deps.notify(`Obsync: sync failed — will retry. ${this.describe(e)}`);
+      const message = this.describe(e);
+      this.setStatus({ kind: "error", message });
+      this.deps.notify(`Obsync: sync failed — will retry. ${message}`);
     } finally {
       this.running = false;
       if (this.queued) {
@@ -256,6 +284,9 @@ export class SyncEngine {
     const base = localHead ? await repo.findMergeBase(localHead, remoteOid) : null;
     const changes = await repo.diffTrees(base, remoteOid);
     let applied = 0;
+    // The commit author IS the remote device name, so a conflict file can name the
+    // device its contents actually came from rather than this one.
+    const remoteDevice = (await repo.commitAuthorName(remoteOid)) ?? "another device";
     log.event("remote.changes", { base: shortHash(base), count: changes.length });
 
     for (const change of changes) {
@@ -275,7 +306,7 @@ export class SyncEngine {
       // cycle aborts before writing anything further.
       const remoteBytes = await decryptBytes(blob, vaultKey);
 
-      if (await this.applyRemoteContent(notePath, remoteBytes, outcome)) applied++;
+      if (await this.applyRemoteContent(notePath, remoteBytes, remoteDevice, outcome)) applied++;
     }
 
     // Converge onto the remote tip. Our content is preserved in the vault and will be
@@ -290,6 +321,7 @@ export class SyncEngine {
   private async applyRemoteContent(
     notePath: string,
     remoteBytes: Uint8Array,
+    remoteDevice: string,
     outcome: SyncOutcome
   ): Promise<boolean> {
     const { vault, index } = this.deps;
@@ -330,16 +362,19 @@ export class SyncEngine {
     });
 
     // No usable ancestor, or a genuine overlap: keep local, park remote alongside it.
-    await this.writeConflictFile(notePath, remoteBytes, outcome);
+    await this.writeConflictFile(notePath, remoteBytes, remoteDevice, outcome);
     return true;
   }
 
   private async writeConflictFile(
     notePath: string,
     remoteBytes: Uint8Array,
+    remoteDevice: string,
     outcome: SyncOutcome
   ): Promise<void> {
-    const device = this.settings.deviceName || "another device";
+    // The file holds the REMOTE version, so it must be named after the device that
+    // produced it. Naming it after this device says the opposite of the truth.
+    const device = remoteDevice || "another device";
     let target = conflictFileName(notePath, device, new Date());
     // Never clobber an earlier conflict file.
     for (let n = 2; await this.deps.vault.exists(target); n++) {
