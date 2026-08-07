@@ -2,14 +2,19 @@
   "compilerOptions": {
     "baseUrl": ".",
     "module": "ESNext",
-    "target": "ES2020",
+    "target": "ES2022",
     "moduleResolution": "bundler",
+    // ES2022 would otherwise switch on define-semantics for class fields, where a
+    // subclass field declaration without an initializer resets whatever the base
+    // constructor assigned. We subclass Plugin/PluginSettingTab/Modal, all of which
+    // assign fields in their constructors, so keep assignment semantics.
+    "useDefineForClassFields": false,
     "allowJs": true,
     "noImplicitAny": true,
     "strictNullChecks": true,
     "esModuleInterop": true,
     "isolatedModules": true,
-    "lib": ["DOM", "ES2020"]
+    "lib": ["DOM", "ES2022"]
   },
   "include": ["src/**/*.ts"]
 }
