@@ -11,16 +11,16 @@
   "devDependencies": {
     "@types/node": "^20.0.0",
     "builtin-modules": "^3.3.0",
-    "esbuild": "^0.21.0",
+    "esbuild": "^0.28.1",
     "obsidian": "latest",
     "tslib": "^2.6.0",
     "typescript": "^5.4.0",
-    "vitest": "^1.6.0"
+    "vitest": "^4.1.10"
   },
   "dependencies": {
     "isomorphic-git": "^1.25.0",
     "node-diff3": "^3.1.2",
-    "openpgp": "^5.11.0",
+    "openpgp": "^6.3.1",
     "zxcvbn": "^4.4.2"
   }
 }
