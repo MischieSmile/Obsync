@@ -1,23 +1,54 @@
-import { Notice, Plugin, TFile } from "obsidian";
+import { App, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
+import zxcvbn from "zxcvbn";
+import { PassphraseSession, type PassphrasePrompt } from "./crypto";
+import { GitRepo } from "./git";
+import { HashIndex } from "./hashIndex";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
-import { PassphraseSession } from "./crypto";
-import { SyncEngine } from "./syncEngine";
+import { SyncEngine, type VaultIO } from "./syncEngine";
+
+/** Plugin data lives here; the shadow repo is a subdirectory of it. */
+const DATA_DIR = ".obsidian/plugins/obsync";
+
+/** zxcvbn score required for a new passphrase. The passphrase IS the security model. */
+const MIN_PASSPHRASE_SCORE = 3;
 
 export default class ObsyncPlugin extends Plugin {
   settings: ObsyncSettings;
   session: PassphraseSession;
   engine: SyncEngine;
+  repo: GitRepo;
+  index: HashIndex;
 
   async onload() {
     await this.loadSettings();
+
+    this.repo = new GitRepo(this.app.vault.adapter, () => this.settings);
+    this.index = new HashIndex(this.app.vault.adapter, DATA_DIR);
     this.session = new PassphraseSession(this);
-    this.engine = new SyncEngine(this, this.session);
+    this.session.configure(this.repo.checkBlobStore(), new ModalPassphrasePrompt(this.app));
+
+    this.engine = new SyncEngine({
+      session: this.session,
+      repo: this.repo,
+      index: this.index,
+      vault: new ObsidianVaultIO(this.app),
+      getSettings: () => this.settings,
+      notify: (message) => new Notice(message),
+      registerInterval: (id) => this.registerInterval(id),
+    });
 
     this.addSettingTab(new ObsyncSettingTab(this.app, this));
 
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => this.engine.requestSync("manual") });
-    this.addCommand({ id: "lock", name: "Lock (forget passphrase)", callback: () => this.session.lock() });
-    this.addCommand({ id: "compact-history", name: "Compact history", callback: () => this.engine.compactHistory() });
+    this.addCommand({
+      id: "lock",
+      name: "Lock (forget passphrase)",
+      callback: () => {
+        this.session.lock();
+        new Notice("Obsync: passphrase forgotten.");
+      },
+    });
+    this.addCommand({ id: "compact-history", name: "Compact history", callback: () => this.compactHistory() });
 
     // Mark files dirty on modify/create/delete/rename -> debounce a sync.
     this.registerEvent(this.app.vault.on("modify", (f) => f instanceof TFile && this.engine.markDirty(f.path)));
@@ -27,11 +58,15 @@ export default class ObsyncPlugin extends Plugin {
 
     // Startup sequence: wait for layout, prompt passphrase, verify, initial sync.
     this.app.workspace.onLayoutReady(async () => {
+      if (!this.settings.repoUrl) {
+        new Notice("Obsync: set a repository URL in settings to start syncing.");
+        return;
+      }
       try {
-        await this.session.ensureUnlocked(); // modal + check-blob verification
-        await this.engine.startupSync();     // pull -> decrypt -> merge -> push leftovers
+        await this.engine.startupSync(); // fetch -> verify passphrase -> merge -> push leftovers
       } catch (e) {
         new Notice("Obsync: working offline — will sync when possible.");
+        console.error("Obsync startup sync failed", e);
       }
       this.engine.startScheduler(); // debounce + safety interval
     });
@@ -41,9 +76,191 @@ export default class ObsyncPlugin extends Plugin {
 
   async onunload() {
     // Best-effort fast push; must be safe to fail (leftovers push on next launch).
-    this.engine.tryQuickPushOnQuit();
+    this.engine?.tryQuickPushOnQuit();
+  }
+
+  private async compactHistory() {
+    try {
+      await this.engine.compactHistory();
+    } catch (e) {
+      new Notice(`Obsync: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   async loadSettings() { this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData()); }
   async saveSettings() { await this.saveData(this.settings); }
+}
+
+/** Adapts Obsidian's vault to the engine's VaultIO port. */
+class ObsidianVaultIO implements VaultIO {
+  constructor(private app: App) {}
+
+  async list(): Promise<string[]> {
+    // getFiles() is the in-memory index and already excludes .obsidian and .trash.
+    return this.app.vault.getFiles().map((f) => f.path);
+  }
+
+  async read(path: string): Promise<Uint8Array> {
+    return new Uint8Array(await this.app.vault.adapter.readBinary(path));
+  }
+
+  async write(path: string, data: Uint8Array): Promise<void> {
+    const slash = path.lastIndexOf("/");
+    if (slash !== -1) await this.ensureFolder(path.slice(0, slash));
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    await this.app.vault.adapter.writeBinary(path, copy.buffer);
+  }
+
+  async exists(path: string): Promise<boolean> {
+    return this.app.vault.adapter.exists(path);
+  }
+
+  async trash(path: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    // system: false routes to the vault's .trash, which stays inside the vault and is
+    // recoverable from within Obsidian.
+    if (file) await this.app.vault.trash(file, false);
+  }
+
+  async delete(path: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file) await this.app.vault.delete(file);
+  }
+
+  private async ensureFolder(dir: string): Promise<void> {
+    const segments = dir.split("/").filter(Boolean);
+    for (let i = 1; i <= segments.length; i++) {
+      const partial = segments.slice(0, i).join("/");
+      if (!(await this.app.vault.adapter.exists(partial))) {
+        await this.app.vault.adapter.mkdir(partial);
+      }
+    }
+  }
+}
+
+/** Opens the modal and resolves what the user typed. */
+class ModalPassphrasePrompt implements PassphrasePrompt {
+  constructor(private app: App) {}
+
+  ask(options: { create: boolean; retry: boolean }): Promise<string | null> {
+    return new Promise((resolve) => {
+      new PassphraseModal(this.app, options, resolve).open();
+    });
+  }
+}
+
+/**
+ * Passphrase entry. On create, enforces a zxcvbn score and asks for confirmation —
+ * there is no recovery path, so a typo here would make the vault unreadable.
+ * The value is handed straight to the session and never stored on the modal.
+ */
+class PassphraseModal extends Modal {
+  private value = "";
+  private confirmValue = "";
+  private settled = false;
+
+  constructor(
+    app: App,
+    private options: { create: boolean; retry: boolean },
+    private resolve: (value: string | null) => void
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("obsync-passphrase-modal");
+
+    contentEl.createEl("h2", {
+      text: this.options.create ? "Set your Obsync passphrase" : "Enter your Obsync passphrase",
+    });
+
+    if (this.options.create) {
+      contentEl.createEl("p", {
+        text:
+          "This passphrase encrypts every note before it leaves this device. It is never " +
+          "stored or sent anywhere, and it cannot be recovered — if you forget it, the " +
+          "synced notes are unreadable. Use a long passphrase of several random words.",
+      });
+    }
+    if (this.options.retry) {
+      const warning = contentEl.createEl("p", { text: "That passphrase didn't match. Try again." });
+      warning.addClass("obsync-error");
+    }
+
+    const feedback = contentEl.createEl("p");
+    feedback.addClass("obsync-strength");
+
+    new Setting(contentEl).setName("Passphrase").addText((text) => {
+      text.inputEl.type = "password";
+      text.inputEl.focus();
+      text.onChange((v) => {
+        this.value = v;
+        if (this.options.create) this.showStrength(feedback);
+      });
+      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
+        if (e.key === "Enter" && !this.options.create) this.submit();
+      });
+    });
+
+    if (this.options.create) {
+      new Setting(contentEl).setName("Confirm passphrase").addText((text) => {
+        text.inputEl.type = "password";
+        text.onChange((v) => {
+          this.confirmValue = v;
+        });
+      });
+    }
+
+    new Setting(contentEl)
+      .addButton((button) =>
+        button
+          .setButtonText(this.options.create ? "Set passphrase" : "Unlock")
+          .setCta()
+          .onClick(() => this.submit())
+      )
+      .addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()));
+  }
+
+  private showStrength(target: HTMLElement) {
+    if (!this.value) {
+      target.setText("");
+      return;
+    }
+    const { score, feedback } = zxcvbn(this.value);
+    const labels = ["very weak", "weak", "fair", "strong", "very strong"];
+    const hint = feedback.warning || feedback.suggestions[0] || "";
+    target.setText(`Strength: ${labels[score]}${hint ? ` — ${hint}` : ""}`);
+    target.toggleClass("obsync-strength-ok", score >= MIN_PASSPHRASE_SCORE);
+  }
+
+  private submit() {
+    if (!this.value) return;
+
+    if (this.options.create) {
+      if (zxcvbn(this.value).score < MIN_PASSPHRASE_SCORE) {
+        new Notice("Obsync: that passphrase is too weak. Use several random words.");
+        return;
+      }
+      if (this.value !== this.confirmValue) {
+        new Notice("Obsync: the two passphrases don't match.");
+        return;
+      }
+    }
+
+    this.settled = true;
+    const value = this.value;
+    this.close();
+    this.resolve(value);
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    // Cancelled: the session stays locked and the caller re-prompts next cycle.
+    if (!this.settled) this.resolve(null);
+    this.value = "";
+    this.confirmValue = "";
+  }
 }

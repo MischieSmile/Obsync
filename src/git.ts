@@ -1,6 +1,7 @@
 import * as git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import type { DataAdapter } from "obsidian";
+import { CHECK_BLOB_PATH, type CheckBlobStore } from "./crypto";
 import { createGitFs } from "./fsAdapter";
 import type { ObsyncSettings } from "./settings";
 
@@ -135,6 +136,46 @@ export class GitRepo {
     await git.writeRef({ ...this.common, ref: `refs/heads/${BRANCH}`, value: remoteOid, force: true });
     await git.checkout({ ...this.common, ref: BRANCH, force: true });
     return true;
+  }
+
+  /** Best common ancestor of two commits, or null when they share no history. */
+  async findMergeBase(a: string, b: string): Promise<string | null> {
+    try {
+      const bases = await git.findMergeBase({ ...this.common, oids: [a, b] });
+      return bases[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Move the branch onto `oid` and make the working tree match, discarding local
+   * commits. Safe only because the vault — not git history — holds our side of the
+   * content; the caller re-encrypts from the vault immediately afterwards.
+   */
+  async resetTo(oid: string): Promise<void> {
+    await git.writeRef({ ...this.common, ref: `refs/heads/${BRANCH}`, value: oid, force: true });
+    await git.checkout({ ...this.common, ref: BRANCH, force: true });
+  }
+
+  /**
+   * The check blob, read from the remote tip when we have one so a second device
+   * verifies against what the vault was actually created with, not its own empty repo.
+   */
+  checkBlobStore(): CheckBlobStore {
+    return {
+      read: async () => {
+        const remoteOid = await this.remoteTrackingOid();
+        if (remoteOid) {
+          const fromRemote = await this.readBlobIfPresent(CHECK_BLOB_PATH, remoteOid);
+          if (fromRemote) return fromRemote;
+        }
+        return this.readBlobIfPresent(CHECK_BLOB_PATH);
+      },
+      write: async (blob) => {
+        await this.writeWorkingFile(CHECK_BLOB_PATH, blob);
+      },
+    };
   }
 
   /** Paths that differ between two commits. `from` null means "everything in `to`". */

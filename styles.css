@@ -1,3 +1,8 @@
 /* Obsync styles: passphrase modal strength meter, sync status */
 .obsync-strength-meter { height: 6px; border-radius: 3px; margin-top: 6px; background: var(--background-modifier-border); }
 .obsync-strength-fill { height: 100%; border-radius: 3px; transition: width 0.2s; }
+
+.obsync-passphrase-modal p { color: var(--text-muted); font-size: var(--font-ui-small); }
+.obsync-passphrase-modal .obsync-error { color: var(--text-error); }
+.obsync-strength { color: var(--text-muted); font-size: var(--font-ui-small); }
+.obsync-strength.obsync-strength-ok { color: var(--text-success); }

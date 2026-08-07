@@ -42,6 +42,11 @@ export class FakeAdapter {
     return [...this.files.keys()].sort();
   }
 
+  /** Raw stored bytes, bypassing the fault injection above. */
+  readBytes(path: string): Uint8Array {
+    return this.files.get(path)?.data ?? new Uint8Array(0);
+  }
+
   async exists(path: string): Promise<boolean> {
     return this.files.has(path) || this.folders.has(path);
   }

@@ -10,6 +10,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
+    "@types/zxcvbn": "^4.4.5",
     "builtin-modules": "^3.3.0",
     "esbuild": "^0.28.1",
     "obsidian": "latest",

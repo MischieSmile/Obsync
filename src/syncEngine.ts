@@ -1,6 +1,46 @@
-import { Notice } from "obsidian";
-import type ObsyncPlugin from "./main";
-import type { PassphraseSession } from "./crypto";
+import { encryptBytes, decryptBytes, type PassphraseSession } from "./crypto";
+import type { GitRepo } from "./git";
+import type { HashIndex } from "./hashIndex";
+import { conflictFileName, mergeNote } from "./merge";
+import type { ObsyncSettings } from "./settings";
+
+export const CIPHER_SUFFIX = ".gpg";
+
+/** Everything the engine needs from the vault, so it can run without Obsidian in tests. */
+export interface VaultIO {
+  /** Every vault-relative path that could be synced. Filtering is the engine's job. */
+  list(): Promise<string[]>;
+  read(path: string): Promise<Uint8Array>;
+  write(path: string, data: Uint8Array): Promise<void>;
+  exists(path: string): Promise<boolean>;
+  /** Move to Obsidian's .trash. Used instead of delete when trashOnRemoteDelete is on. */
+  trash(path: string): Promise<void>;
+  delete(path: string): Promise<void>;
+}
+
+export interface SyncEngineDeps {
+  session: PassphraseSession;
+  repo: GitRepo;
+  index: HashIndex;
+  vault: VaultIO;
+  getSettings(): ObsyncSettings;
+  notify(message: string): void;
+  registerInterval(id: number): void;
+}
+
+export interface SyncOutcome {
+  changed: number;
+  deleted: number;
+  pulled: number;
+  conflicts: string[];
+  committed: boolean;
+  pushed: boolean;
+}
+
+export type SyncReason = "manual" | "debounce" | "interval" | "startup" | "quit";
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 /**
  * Owns scheduling + the sync cycle. ONE mutex: a cycle never overlaps another;
@@ -24,40 +64,319 @@ export class SyncEngine {
   private queued = false;
   private debounceTimer: number | null = null;
 
-  constructor(private plugin: ObsyncPlugin, private session: PassphraseSession) {}
+  constructor(private deps: SyncEngineDeps) {}
 
-  markDirty(path: string) { if (this.isSyncable(path)) { this.dirty.add(path); this.scheduleDebounced(); } }
-  markDeleted(path: string) { if (this.isSyncable(path)) { this.deleted.add(path); this.scheduleDebounced(); } }
-
-  startScheduler() {
-    const mins = this.plugin.settings.intervalMinutes;
-    if (mins > 0) this.plugin.registerInterval(window.setInterval(() => this.requestSync("interval"), mins * 60_000));
+  private get settings(): ObsyncSettings {
+    return this.deps.getSettings();
   }
 
-  private scheduleDebounced() {
-    if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => this.requestSync("debounce"),
-      this.plugin.settings.debounceSeconds * 1000);
-  }
-
-  async requestSync(_reason: "manual" | "debounce" | "interval" | "startup") {
-    if (this.running) { this.queued = true; return; }
-    this.running = true;
-    try { await this.runCycle(); }
-    catch (e) { new Notice("Obsync: sync failed — will retry. " + (e as Error).message); }
-    finally {
-      this.running = false;
-      if (this.queued) { this.queued = false; this.requestSync("debounce"); }
+  markDirty(path: string) {
+    if (this.isSyncable(path)) {
+      this.dirty.add(path);
+      this.deleted.delete(path);
+      this.scheduleDebounced();
     }
   }
 
-  async startupSync() { /* ensureCloned -> requestSync("startup"); on fresh clone, full decrypt pass */ }
-  async runCycle() { /* TODO: the 5 steps above */ }
-  tryQuickPushOnQuit() { /* TODO best-effort, no awaiting guarantees */ }
-  async compactHistory() { /* TODO confirm dialog -> git.squashAllHistory() */ }
+  markDeleted(path: string) {
+    if (this.isSyncable(path)) {
+      this.deleted.add(path);
+      this.dirty.delete(path);
+      this.scheduleDebounced();
+    }
+  }
+
+  startScheduler() {
+    const mins = this.settings.intervalMinutes;
+    if (mins > 0) {
+      this.deps.registerInterval(window.setInterval(() => this.requestSync("interval"), mins * 60_000));
+    }
+  }
+
+  private scheduleDebounced() {
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = window.setTimeout(
+      () => this.requestSync("debounce"),
+      this.settings.debounceSeconds * 1000
+    );
+  }
+
+  async requestSync(reason: SyncReason): Promise<void> {
+    if (this.running) {
+      this.queued = true;
+      return;
+    }
+    this.running = true;
+    try {
+      await this.runCycle(reason);
+    } catch (e) {
+      this.deps.notify(`Obsync: sync failed — will retry. ${describe(e)}`);
+    } finally {
+      this.running = false;
+      if (this.queued) {
+        this.queued = false;
+        void this.requestSync("debounce");
+      }
+    }
+  }
+
+  async startupSync(): Promise<void> {
+    await this.deps.repo.ensureCloned();
+    await this.deps.index.load();
+    await this.requestSync("startup");
+  }
+
+  /**
+   * The cycle. Nothing is recorded as synced until the push succeeds, so an
+   * interrupted run re-does its work next time rather than losing it.
+   */
+  async runCycle(reason: SyncReason = "manual"): Promise<SyncOutcome> {
+    const { repo, index, session } = this.deps;
+    const outcome: SyncOutcome = {
+      changed: 0,
+      deleted: 0,
+      pulled: 0,
+      conflicts: [],
+      committed: false,
+      pushed: false,
+    };
+
+    // Fetch BEFORE unlocking. The check blob lives in the remote tip, and a device
+    // joining an existing vault has none locally yet — verifying first would find no
+    // blob, fall into "create" mode, and silently accept any passphrase.
+    await repo.ensureCloned();
+    const { remoteOid } = await repo.fetchRemote();
+
+    // Only now can the passphrase be checked against the real blob, still BEFORE any
+    // decrypted bytes can reach the vault.
+    const passphrase = await session.ensureUnlocked();
+    const localHead = await repo.headOid();
+
+    if (remoteOid && remoteOid !== localHead) {
+      const applied = await this.integrateRemote(localHead, remoteOid, passphrase, outcome);
+      outcome.pulled = applied;
+    }
+
+    // Encrypt local work AFTER integrating, so merged content is what gets committed.
+    const { changed, deleted } = await this.stageLocalChanges(passphrase, outcome);
+    outcome.changed = changed.length;
+    outcome.deleted = deleted.length;
+
+    const message = `sync ${new Date().toISOString()} (${changed.length} changed, ${deleted.length} deleted) [${
+      this.settings.deviceName || "device"
+    }]`;
+    const commitOid = await repo.commitAll(message);
+    outcome.committed = commitOid !== null;
+
+    if (commitOid !== null) {
+      await repo.push();
+      outcome.pushed = true;
+    }
+
+    // Step 5: only now is it safe to claim these are synced.
+    for (const { path, plaintext } of changed) await index.setSynced(path, plaintext);
+    for (const path of deleted) await index.remove(path);
+    await index.save();
+
+    this.dirty.clear();
+    this.deleted.clear();
+
+    if (outcome.conflicts.length > 0) {
+      this.deps.notify(
+        `Obsync: ${outcome.conflicts.length} note(s) had conflicting edits — both versions kept.`
+      );
+    }
+    if (reason === "manual") {
+      this.deps.notify(
+        outcome.committed
+          ? `Obsync: synced (${outcome.changed} changed, ${outcome.deleted} deleted).`
+          : "Obsync: already up to date."
+      );
+    }
+    return outcome;
+  }
+
+  /**
+   * Bring remote work into the vault. Returns how many notes were updated.
+   *
+   * Fast-forward when we have nothing of our own; otherwise reconcile each remote
+   * change against the base snapshot and reset onto the remote tip. Resetting is
+   * safe because the vault, not git history, is the source of truth for our side:
+   * stageLocalChanges re-encrypts everything that differs from the index afterwards.
+   */
+  private async integrateRemote(
+    localHead: string | null,
+    remoteOid: string,
+    passphrase: string,
+    outcome: SyncOutcome
+  ): Promise<number> {
+    const { repo, index } = this.deps;
+
+    const base = localHead ? await repo.findMergeBase(localHead, remoteOid) : null;
+    const changes = await repo.diffTrees(base, remoteOid);
+    let applied = 0;
+
+    for (const change of changes) {
+      const notePath = toNotePath(change.path);
+      if (!notePath || !this.isSyncable(notePath)) continue;
+
+      if (change.type === "delete") {
+        if (await this.applyRemoteDeletion(notePath)) applied++;
+        continue;
+      }
+
+      const blob = await repo.readBlobIfPresent(change.path, remoteOid);
+      if (!blob) continue;
+      // A decryption failure here must not reach the vault; let it propagate so the
+      // cycle aborts before writing anything further.
+      const remoteBytes = await decryptBytes(blob, passphrase);
+
+      if (await this.applyRemoteContent(notePath, remoteBytes, outcome)) applied++;
+    }
+
+    // Converge onto the remote tip. Our content is preserved in the vault and will be
+    // re-encrypted into the new working tree by stageLocalChanges.
+    await repo.resetTo(remoteOid);
+    await index.save();
+    return applied;
+  }
+
+  /** Write remote content into the vault, merging when we've also changed the note. */
+  private async applyRemoteContent(
+    notePath: string,
+    remoteBytes: Uint8Array,
+    outcome: SyncOutcome
+  ): Promise<boolean> {
+    const { vault, index } = this.deps;
+
+    if (!(await vault.exists(notePath))) {
+      await vault.write(notePath, remoteBytes);
+      return true;
+    }
+
+    const localBytes = await vault.read(notePath);
+    if (!(await index.hasChanged(notePath, localBytes))) {
+      // We haven't touched it since the last sync — the remote wins outright.
+      await vault.write(notePath, remoteBytes);
+      return true;
+    }
+
+    if (sameBytes(localBytes, remoteBytes)) return false;
+
+    // Both sides changed. Merge at the plaintext level; never write conflict markers.
+    const baseText = await index.readBase(notePath);
+    if (baseText !== null) {
+      const merged = mergeNote(baseText, decoder.decode(localBytes), decoder.decode(remoteBytes));
+      if (merged.ok) {
+        await vault.write(notePath, encoder.encode(merged.merged));
+        return true;
+      }
+    }
+
+    // No usable ancestor, or a genuine overlap: keep local, park remote alongside it.
+    await this.writeConflictFile(notePath, remoteBytes, outcome);
+    return true;
+  }
+
+  private async writeConflictFile(
+    notePath: string,
+    remoteBytes: Uint8Array,
+    outcome: SyncOutcome
+  ): Promise<void> {
+    const device = this.settings.deviceName || "another device";
+    let target = conflictFileName(notePath, device, new Date());
+    // Never clobber an earlier conflict file.
+    for (let n = 2; await this.deps.vault.exists(target); n++) {
+      target = conflictFileName(notePath, `${device} ${n}`, new Date());
+    }
+    await this.deps.vault.write(target, remoteBytes);
+    outcome.conflicts.push(notePath);
+  }
+
+  /** Remote deleted a note. Trash rather than delete unless configured otherwise. */
+  private async applyRemoteDeletion(notePath: string): Promise<boolean> {
+    const { vault, index } = this.deps;
+    if (!(await vault.exists(notePath))) {
+      await index.remove(notePath);
+      return false;
+    }
+
+    const localBytes = await vault.read(notePath);
+    if (await index.hasChanged(notePath, localBytes)) {
+      // Edited here, deleted there. Keep our copy — a sync bug must never destroy a
+      // note — and let the next cycle push it back as a re-creation.
+      return false;
+    }
+
+    if (this.settings.trashOnRemoteDelete) await vault.trash(notePath);
+    else await vault.delete(notePath);
+    await index.remove(notePath);
+    return true;
+  }
+
+  /**
+   * Encrypt everything that actually changed into the shadow working tree.
+   * Compares plaintext hashes, so unchanged notes are never re-encrypted.
+   */
+  private async stageLocalChanges(
+    passphrase: string,
+    _outcome: SyncOutcome
+  ): Promise<{ changed: { path: string; plaintext: Uint8Array }[]; deleted: string[] }> {
+    const { vault, repo, index } = this.deps;
+
+    const present = (await vault.list()).filter((path) => this.isSyncable(path));
+    const changed: { path: string; plaintext: Uint8Array }[] = [];
+
+    for (const path of present) {
+      const plaintext = await vault.read(path);
+      if (!(await index.hasChanged(path, plaintext))) continue;
+      const ciphertext = await encryptBytes(plaintext, passphrase);
+      await repo.writeWorkingFile(path + CIPHER_SUFFIX, ciphertext);
+      changed.push({ path, plaintext });
+    }
+
+    // A full scan also catches notes deleted while the plugin wasn't running, which
+    // the in-memory dirty/deleted sets can't know about.
+    const seen = new Set(present);
+    const deleted = index.paths().filter((path) => !seen.has(path));
+    for (const path of deleted) await repo.deleteWorkingFile(path + CIPHER_SUFFIX);
+
+    return { changed, deleted };
+  }
+
+  /** Best-effort push on quit. Must be safe to fail. */
+  tryQuickPushOnQuit(): void {
+    if (this.running) return;
+    void this.requestSync("quit").catch(() => {
+      // The debounce and the next-launch push of leftovers are the real guarantee.
+    });
+  }
+
+  async compactHistory(): Promise<void> {
+    await this.deps.repo.squashAllHistory();
+  }
 
   private isSyncable(path: string): boolean {
     if (path.startsWith(".obsidian/") || path.startsWith(".trash/")) return false;
-    return !this.plugin.settings.excludedFolders.some((f) => f && path.startsWith(f.replace(/\/?$/, "/")));
+    if (path.endsWith(CIPHER_SUFFIX)) return false;
+    return !this.settings.excludedFolders.some((f) => f && path.startsWith(f.replace(/\/?$/, "/")));
   }
+}
+
+/** "Notes/Ideas.md.gpg" -> "Notes/Ideas.md"; null for anything not a synced blob. */
+function toNotePath(repoPath: string): string | null {
+  if (repoPath === ".vault-check.gpg") return null;
+  if (!repoPath.endsWith(CIPHER_SUFFIX)) return null;
+  return repoPath.slice(0, -CIPHER_SUFFIX.length);
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function describe(e: unknown): string {
+  // Never surface the passphrase or decrypted content in a notice.
+  return e instanceof Error ? e.message : String(e);
 }

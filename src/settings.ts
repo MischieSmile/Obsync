@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ObsyncPlugin from "./main";
 
 export interface ObsyncSettings {
@@ -20,21 +20,143 @@ export const DEFAULT_SETTINGS: ObsyncSettings = {
   autoLockMinutes: 0, corsProxy: "",
 };
 
+/** Parse a number field, falling back to the default rather than storing NaN. */
+function toNumber(value: string, fallback: number, min = 0): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
+
 export class ObsyncSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: ObsyncPlugin) { super(app, plugin); }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    // TODO: Settings UI per CLAUDE.md "Settings surface":
-    //  - text fields: repoUrl, authToken (password-style input), deviceName, corsProxy
-    //  - numbers/toggles: debounceSeconds, intervalMinutes, trashOnRemoteDelete, autoLockMinutes
-    //  - excludedFolders (comma-separated or list editor)
-    //  - action buttons: "Sync now", "Set/Change passphrase" (zxcvbn meter, score >= 3),
-    //    "Compact history" (confirm dialog: squashes all history + force-push)
-    new Setting(containerEl).setName("Repository URL").addText((t) =>
-      t.setValue(this.plugin.settings.repoUrl).onChange(async (v) => {
-        this.plugin.settings.repoUrl = v.trim();
-        await this.plugin.saveSettings();
-      }));
+    const settings = this.plugin.settings;
+    const save = () => this.plugin.saveSettings();
+
+    new Setting(containerEl).setName("Remote").setHeading();
+
+    new Setting(containerEl)
+      .setName("Repository URL")
+      .setDesc("HTTPS URL of a private Git repo. SSH remotes are not supported.")
+      .addText((t) =>
+        t.setPlaceholder("https://github.com/you/vault.git")
+          .setValue(settings.repoUrl)
+          .onChange(async (v) => {
+            settings.repoUrl = v.trim();
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("Access token")
+      .setDesc(
+        "GitHub fine-grained personal access token with read/write access to that repo. " +
+        "Stored in plain text in this plugin's data.json — anyone with access to your " +
+        "vault files can read it. Your notes stay encrypted regardless."
+      )
+      .addText((t) => {
+        t.inputEl.type = "password";
+        t.setValue(settings.authToken).onChange(async (v) => {
+          settings.authToken = v.trim();
+          await save();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Device name")
+      .setDesc("Identifies this device in commit messages and conflict file names.")
+      .addText((t) =>
+        t.setPlaceholder("laptop")
+          .setValue(settings.deviceName)
+          .onChange(async (v) => {
+            settings.deviceName = v.trim();
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("CORS proxy")
+      .setDesc("Only needed on mobile if requests to the remote are blocked. Leave blank otherwise.")
+      .addText((t) =>
+        t.setPlaceholder("")
+          .setValue(settings.corsProxy)
+          .onChange(async (v) => {
+            settings.corsProxy = v.trim();
+            await save();
+          }));
+
+    new Setting(containerEl).setName("Syncing").setHeading();
+
+    new Setting(containerEl)
+      .setName("Idle delay (seconds)")
+      .setDesc("How long to wait after you stop typing before syncing.")
+      .addText((t) =>
+        t.setValue(String(settings.debounceSeconds))
+          .onChange(async (v) => {
+            settings.debounceSeconds = toNumber(v, DEFAULT_SETTINGS.debounceSeconds, 1);
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("Safety interval (minutes)")
+      .setDesc("Sync at least this often even while you keep working. 0 disables it.")
+      .addText((t) =>
+        t.setValue(String(settings.intervalMinutes))
+          .onChange(async (v) => {
+            settings.intervalMinutes = toNumber(v, DEFAULT_SETTINGS.intervalMinutes);
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("Excluded folders")
+      .setDesc("Comma-separated folder paths that are never synced. .obsidian is always excluded.")
+      .addTextArea((t) =>
+        t.setPlaceholder("Private, Work/Drafts")
+          .setValue(settings.excludedFolders.join(", "))
+          .onChange(async (v) => {
+            settings.excludedFolders = v.split(",").map((s) => s.trim()).filter(Boolean);
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("Trash notes deleted on other devices")
+      .setDesc("Move them to the vault's .trash instead of deleting them outright. Recommended.")
+      .addToggle((t) =>
+        t.setValue(settings.trashOnRemoteDelete).onChange(async (v) => {
+          settings.trashOnRemoteDelete = v;
+          await save();
+        }));
+
+    new Setting(containerEl).setName("Security").setHeading();
+
+    new Setting(containerEl)
+      .setName("Auto-lock after (minutes)")
+      .setDesc("Forget the passphrase after this much idle time. 0 keeps it until Obsidian closes.")
+      .addText((t) =>
+        t.setValue(String(settings.autoLockMinutes))
+          .onChange(async (v) => {
+            settings.autoLockMinutes = toNumber(v, DEFAULT_SETTINGS.autoLockMinutes);
+            await save();
+          }));
+
+    new Setting(containerEl).setName("Actions").setHeading();
+
+    new Setting(containerEl)
+      .setName("Sync now")
+      .setDesc("Run a sync cycle immediately.")
+      .addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.engine.requestSync("manual")));
+
+    new Setting(containerEl)
+      .setName("Lock")
+      .setDesc("Forget the passphrase. The next sync will ask for it again.")
+      .addButton((b) =>
+        b.setButtonText("Lock").onClick(() => {
+          this.plugin.session.lock();
+          new Notice("Obsync: passphrase forgotten.");
+        }));
+
+    // Change passphrase (rotation) and Compact history are M4; they are deliberately
+    // absent rather than present-and-broken.
   }
 }
