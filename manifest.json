@@ -1,0 +1,9 @@
+{
+  "id": "obsync",
+  "name": "Obsync",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync your vault through a private Git repo with passphrase-based client-side encryption. The remote only ever sees ciphertext.",
+  "author": "you",
+  "isDesktopOnly": false
+}
