@@ -1,5 +1,6 @@
-import { App, Menu, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
+import { App, Menu, Modal, Notice, Plugin, Setting, TFile, requestUrl } from "obsidian";
 import { VAULT_KEY_PATH, PassphraseSession, type PassphrasePrompt } from "./crypto";
+import { fetchRepoVisibility } from "./repoVisibility";
 import { GitRepo, explainRemoteError } from "./git";
 import { createObsidianHttp } from "./http";
 import { HashIndex } from "./hashIndex";
@@ -60,6 +61,8 @@ export default class ObsyncPlugin extends Plugin {
       getSettings: () => this.settings,
       notify: (message) => new Notice(message),
       registerInterval: (id) => this.registerInterval(id),
+      checkRepoVisibility: (url, token) => fetchRepoVisibility(url, token, requestUrl),
+      confirmPublicRepo: (url) => this.confirmPublicRepo(url),
       onStatus: (status) => {
         this.renderStatus(status);
         // Every unlock path ends in a status change, so hooking here covers all three
@@ -291,6 +294,60 @@ export default class ObsyncPlugin extends Plugin {
     } catch (e) {
       new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
     }
+  }
+
+  /**
+   * Warn that the remote is PUBLIC, and record the answer against that URL.
+   *
+   * Filenames are plaintext and mirrored 1:1, so a public repo publishes every note
+   * title and folder name. Contents stay encrypted, which is why this warns rather than
+   * refuses: publishing an encrypted vault in the open is a legitimate choice, just not
+   * one anybody should make by accident.
+   *
+   * Keyed by URL, so pointing at a different repository asks again — the acknowledgment
+   * is about one repository being public, not about having once dismissed a dialog.
+   */
+  async confirmPublicRepo(repoUrl: string): Promise<boolean> {
+    const accepted = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "This repository is public",
+          body: [
+            "Anyone on the internet can see this repository, and Obsync does not encrypt " +
+              "file names. Every note TITLE and every folder name will be publicly " +
+              "readable, along with when you edit them.",
+            "The note contents stay encrypted. Nobody can read what is inside them " +
+              "without your passphrase.",
+            "If that is not what you want, make the repository private on GitHub — it " +
+              "takes a moment and nothing here has to change.",
+          ],
+          confirmText: "I understand — sync anyway",
+          cancelText: "Don't sync yet",
+        },
+        resolve
+      ).open();
+    });
+
+    if (accepted && !this.settings.acknowledgedPublicRepos.includes(repoUrl)) {
+      this.settings.acknowledgedPublicRepos.push(repoUrl);
+      await this.saveSettings();
+    }
+    return accepted;
+  }
+
+  /**
+   * Setup-time check, so a public repo is caught while the user is still in settings
+   * rather than at the first push. Silent unless the answer is a definite "public".
+   */
+  async warnIfPublicRepo() {
+    const { repoUrl, authToken, acknowledgedPublicRepos } = this.settings;
+    if (!repoUrl || acknowledgedPublicRepos.includes(repoUrl)) return;
+
+    const visibility = await fetchRepoVisibility(repoUrl, authToken, requestUrl);
+    this.log.event("repo.visibility", { visibility, when: "setup" });
+    if (visibility !== "public") return;
+    await this.confirmPublicRepo(repoUrl);
   }
 
   /**

@@ -407,6 +407,12 @@ rather than a measurement of it.
   `Notes/Ideas.md` ↔ `Notes/Ideas.md.gpg`. Metadata (titles, folder structure) is
   knowingly not hidden in v1 — document this in README. Filename encryption is a
   possible v2 behind a setting; do not build it now.
+  **Consequence, and it is now enforced:** in a PUBLIC repo that mirroring publishes
+  every note title and folder name. `src/repoVisibility.ts` probes the repo's visibility
+  and warns once per repo URL before publishing to it. It warns, never blocks — an
+  encrypted vault in a public repo is a legitimate choice — and it **fails open** on any
+  answer it cannot obtain, because a Contents-only token cannot read repo metadata and
+  must keep syncing normally.
 - `.obsidian/` is never synced. `excludedFolders` setting skips additional folders.
   **"Excluded" means UNTRACKED, never deleted — this is a hard rule, learned from a
   live data-loss bug (see G3).** An excluded path is invisible to sync in both
@@ -1100,11 +1106,21 @@ and renumbering G3 to G2 would silently reuse a label that meant something else.
        PAT but never says how to get the plugin into a vault. Until directory listing
        lands that means BRAT or a manual `main.js`/`manifest.json`/`styles.css` drop, and
        the pre-release reader is exactly the person who needs it spelled out.
-     - **Nothing warns that a PUBLIC repo leaks the whole note tree.** Filenames and
-       folder structure are deliberately plaintext (documented as a v1 limitation), so a
-       public repo publishes every note title. The README says to create a private repo
-       but never says what goes wrong otherwise, and the plugin does not check the
-       repo's visibility even though `GET /repos/:owner/:name` reports it.
+     - ~~**Nothing warns that a PUBLIC repo leaks the whole note tree.**~~
+       **FIXED 2026-08-08.** Filenames and folder structure are deliberately plaintext,
+       so a public repo publishes every note title; the README said to create a private
+       repo but never said what goes wrong otherwise, and nothing checked. Now
+       `src/repoVisibility.ts` probes `GET /repos/:owner/:name` at setup (when the URL
+       changes) and again before the first push to an unacknowledged URL, warns that
+       titles and folder names are world-readable while contents stay encrypted, and
+       records the acknowledgment **per repo URL**.
+       **It never blocks and it fails OPEN.** Publishing an encrypted vault in the open
+       is a legitimate choice; and an unknown answer — a non-GitHub host, offline, rate
+       limited, or a Contents-only token that cannot read repository metadata — pushes
+       normally and says nothing. A `"public"` verdict is always a positive fact from
+       the API, never inferred from a failure. Declining holds the push and leaves the
+       note pending rather than marking it synced, so nothing is lost; background cycles
+       then stay silent and only a user-initiated sync asks again.
      - ~~**The recovery key is never offered at vault creation.**~~ **FIXED 2026-08-08.**
        It existed only as a settings action and a post-reset prompt, so a user who set a
        passphrase and never opened settings had no recovery path at the one moment it is

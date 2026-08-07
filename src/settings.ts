@@ -15,6 +15,14 @@ export interface ObsyncSettings {
   defaultBranch: string;
   /** Verbose diagnostics to the developer console. Never logs note contents. */
   debugLogging: boolean;
+  /**
+   * Repo URLs the user has been warned about, and accepted, as PUBLIC.
+   *
+   * Keyed by URL rather than a single boolean so that pointing at a different repo asks
+   * again — the acknowledgment is about one repository being public, not about the user
+   * having once dismissed a dialog.
+   */
+  acknowledgedPublicRepos: string[];
 }
 
 export const DEFAULT_SETTINGS: ObsyncSettings = {
@@ -24,6 +32,7 @@ export const DEFAULT_SETTINGS: ObsyncSettings = {
   autoLockMinutes: 0, corsProxy: "",
   defaultBranch: "main",
   debugLogging: false,
+  acknowledgedPublicRepos: [],
 };
 
 /** Parse a number field, falling back to the default rather than storing NaN. */
@@ -65,7 +74,13 @@ export class ObsyncSettingTab extends PluginSettingTab {
 
       this.plugin.engine?.restartScheduler();
       if (autoLockChanged) this.plugin.engine?.applyAutoLockSetting();
-      if (repoUrlChanged) this.plugin.repo?.resetBranchCache();
+      if (repoUrlChanged) {
+        this.plugin.repo?.resetBranchCache();
+        // Catch a public repo here, while the user is still in settings, rather than at
+        // the first push. Deliberately not awaited: it is an advisory network probe and
+        // must never make the settings field feel stuck.
+        void this.plugin.warnIfPublicRepo?.();
+      }
     };
 
     new Setting(containerEl).setName("Remote").setHeading();

@@ -82,7 +82,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Reject if `promise` has not settled within `ms`. A non-positive timeout disables the
  * bound entirely, which is what the tests and the Node live-remote script use.
  */
-function withTimeout<T>(promise: Promise<T>, ms: number, describe: () => string): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, ms: number, describe: () => string): Promise<T> {
   if (!(ms > 0)) return promise;
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new RequestTimeoutError(describe())), ms);

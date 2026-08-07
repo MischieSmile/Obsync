@@ -13,6 +13,7 @@ import { isProbablyBinary } from "./binary";
 import { conflictFileName, mergeNote } from "./merge";
 import { describeError } from "./redact";
 import type { ObsyncSettings } from "./settings";
+import type { RepoVisibility } from "./repoVisibility";
 
 export const CIPHER_SUFFIX = ".gpg";
 
@@ -39,6 +40,16 @@ export interface SyncEngineDeps {
   registerInterval(id: number): void;
   /** Optional: the status bar subscribes to this. */
   onStatus?(status: SyncStatus): void;
+  /**
+   * Ask GitHub whether the remote is publicly readable. Must never throw: everything it
+   * cannot determine is "unknown", which pushes normally. See src/repoVisibility.ts.
+   */
+  checkRepoVisibility?(repoUrl: string, token: string): Promise<RepoVisibility>;
+  /**
+   * Warn that a PUBLIC repo exposes every note title and folder name, and return
+   * whether the user accepts. Implementations persist the acceptance per URL.
+   */
+  confirmPublicRepo?(repoUrl: string): Promise<boolean>;
   /** Watchdog bound, overridable so tests don't wait minutes. See CYCLE_WATCHDOG_MS. */
   watchdogMs?: number;
   /**
@@ -213,6 +224,10 @@ export class SyncEngine {
   private awaitingPassphrase = false;
 
   /** Absolute wall-clock instant the vault auto-locks. null = auto-lock not armed. */
+  /** Repo URL whose visibility was probed this session; one API call per URL. */
+  private visibilityProbed: string | null = null;
+  /** Repo URL whose public-repo warning was declined this session. */
+  private publicRepoDeclined: string | null = null;
   private autoLockDeadlineAt: number | null = null;
   private autoLockTimer: number | null = null;
   /** Deadline expired while a cycle held the key; wipe as soon as that cycle settles. */
@@ -577,6 +592,57 @@ export class SyncEngine {
   }
 
   /** Run `fn` with the watchdog disarmed, for waits that are legitimately unbounded. */
+  /**
+   * May this cycle publish to the configured remote?
+   *
+   * Only ever false for one reason: the repository is PUBLIC, the user has not
+   * acknowledged that for this URL, and they declined the warning. Filenames are
+   * plaintext and mirrored 1:1, so a public repo publishes every note title and folder
+   * name; contents stay encrypted, which makes this a metadata leak worth one dialog
+   * rather than something to forbid. Public-with-informed-consent is legitimate.
+   *
+   * **Fails open at every step.** An unknown visibility — non-GitHub host, offline, rate
+   * limited, or a token scoped to Contents-only that cannot read repo metadata — pushes
+   * normally and says nothing. A token that can push but not introspect the repository
+   * is a perfectly good configuration and must never be broken by a warning system.
+   *
+   * Probed at most once per session per URL, and only when there is something to push.
+   */
+  private async mayPublishTo(reason: SyncReason): Promise<boolean> {
+    const { repoUrl, authToken, acknowledgedPublicRepos } = this.settings;
+    if (!repoUrl || acknowledgedPublicRepos.includes(repoUrl)) return true;
+
+    const confirm = this.deps.confirmPublicRepo;
+    const probe = this.deps.checkRepoVisibility;
+    if (!confirm || !probe) return true; // not wired (tests, headless) — never block
+
+    if (this.publicRepoDeclined === repoUrl) {
+      // Already said no this session. Re-ask only when the user asked for a sync; a
+      // background cycle must not pop a dialog, exactly as with a locked vault.
+      if (!PROMPTING_REASONS.has(reason)) return false;
+    } else if (this.visibilityProbed === repoUrl) {
+      return true; // probed earlier this session and it was not a public repo
+    }
+
+    if (this.visibilityProbed !== repoUrl) {
+      const visibility = await probe(repoUrl, authToken);
+      this.visibilityProbed = repoUrl;
+      this.deps.log.event("repo.visibility", { visibility });
+      if (visibility !== "public") return true;
+    }
+
+    // The dialog wait is unbounded by design, like the passphrase modal, so it must not
+    // count against the watchdog.
+    const accepted = await this.withWatchdogPaused(() => confirm(repoUrl));
+    if (accepted) {
+      this.publicRepoDeclined = null;
+      return true;
+    }
+    this.publicRepoDeclined = repoUrl;
+    this.deps.notify("Obsync: not syncing to a public repository until you confirm.");
+    return false;
+  }
+
   private async withWatchdogPaused<T>(fn: () => Promise<T>): Promise<T> {
     this.awaitingPassphrase = true;
     this.clearWatchdog();
@@ -841,9 +907,15 @@ export class SyncEngine {
 
     if (commitOid !== null) {
       this.checkpoint(generation);
-      await repo.push();
-      outcome.pushed = true;
-      log.event("cycle.pushed", { commit: shortHash(commitOid) });
+      if (await this.mayPublishTo(reason)) {
+        await repo.push();
+        outcome.pushed = true;
+        log.event("cycle.pushed", { commit: shortHash(commitOid) });
+      } else {
+        // Declined the public-repo warning. The commit stays local and the index is NOT
+        // advanced below, so nothing is recorded as synced and the next cycle retries.
+        log.event("cycle.push-held-public-repo");
+      }
     } else {
       // Nothing staged. Expected when the cycle found no local work; suspicious
       // otherwise, which is what the uncommitted branch below reports.
@@ -872,12 +944,19 @@ export class SyncEngine {
     // Leaving the index untouched instead costs one redundant re-encrypt and commit on
     // the next cycle, and converges. Cheap wrong vs. quiet wrong, same trade as the
     // fencing rule above.
-    if (commitOid !== null) {
+    // The test is PUBLISHED, not merely committed: a commit that never left this device
+    // is not synced, and saying otherwise is the same wrong claim as above. A push held
+    // by the public-repo warning lands here, and its local commit is simply built on
+    // next cycle — the identical converge-by-redundant-work trade as a fenced cycle.
+    if (outcome.pushed) {
       for (const { path, plaintext } of changed) await index.setSynced(path, plaintext);
       for (const path of deleted) await index.remove(path);
       await index.save();
     } else if (changed.length > 0 || deleted.length > 0) {
-      log.event("cycle.uncommitted", { changed: changed.length, deleted: deleted.length });
+      log.event(commitOid !== null ? "cycle.unpublished" : "cycle.uncommitted", {
+        changed: changed.length,
+        deleted: deleted.length,
+      });
     }
 
     // Cleared either way. These are the watcher's hints, not the record of what is

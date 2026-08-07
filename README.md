@@ -26,6 +26,13 @@ folder names, their approximate sizes, and when each one changed.
 This is a deliberate v1 design decision, not an oversight. Encrypting filenames is
 under consideration for a later version.
 
+**Obsync checks whether your repository is public**, and warns before it uploads
+anything if it is — because in a public repo those filenames are readable by the entire
+internet. You can accept and continue if that is genuinely what you want; the warning is
+asked once per repository. If Obsync cannot tell (a self-hosted remote, no connection,
+or a token scoped tightly enough that it cannot read repository settings) it stays quiet
+and syncs normally rather than nagging or blocking.
+
 **If a note's title is sensitive, rename it or keep it out of sync.** Give the file an
 innocuous name, or put it in an [excluded folder](#settings).
 
@@ -55,7 +62,9 @@ Budget about ten minutes for the first device.
 
 On GitHub, create a new repository:
 
-- **Visibility:** Private.
+- **Visibility:** Private. Obsync will warn you before uploading to a public
+  repository, because your note titles and folder names would be world-readable — see
+  [What the remote can and cannot see](#what-the-remote-can-and-cannot-see).
 - **Do NOT** tick "Add a README file". Leave "Add .gitignore" and "Choose a license" on
   None.
 

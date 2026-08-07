@@ -1864,6 +1864,140 @@ describe("scoped staging includes the vault key", () => {
   }, 30_000);
 });
 
+/**
+ * Public repos leak every note TITLE and folder name, because filenames are plaintext
+ * and mirrored 1:1. Contents stay encrypted, so this warns rather than forbids —
+ * publishing an encrypted vault in the open is legitimate, just not by accident.
+ *
+ * The invariant that matters most is the one that is NOT about warning: an advisory
+ * check must never be able to break a working setup. A Contents-only token can push but
+ * cannot read repository metadata, and those users must sync exactly as before.
+ */
+describe("public repository warning", () => {
+  function engineWith(
+    visibility: "public" | "private" | "unknown",
+    accept: boolean,
+    extra: Partial<SyncEngineDeps> = {}
+  ) {
+    const asked: string[] = [];
+    const probed: string[] = [];
+    const engine = newEngine({
+      checkRepoVisibility: async (url) => {
+        probed.push(url);
+        return visibility;
+      },
+      confirmPublicRepo: async (url) => {
+        asked.push(url);
+        return accept;
+      },
+      ...extra,
+    });
+    return { engine, asked, probed };
+  }
+
+  it("holds the push until a public repo is acknowledged, and keeps the note pending", async () => {
+    const { engine, asked } = engineWith("public", false);
+    vault.put("a.md", "alpha");
+
+    const outcome = await engine.runCycle("manual");
+
+    expect(asked).toEqual([settings.repoUrl]);
+    expect(outcome.pushed).toBe(false);
+    expect(repo.pushes).toBe(0);
+    // Held, not lost: the index must NOT record it as synced, or the note would stop
+    // syncing the moment the user later accepted.
+    expect(await index.hasChanged("a.md", bytes("alpha"))).toBe(true);
+  });
+
+  it("pushes once accepted, and records the acknowledgment for that URL", async () => {
+    const { engine, asked } = engineWith("public", true);
+    vault.put("a.md", "alpha");
+
+    const outcome = await engine.runCycle("manual");
+
+    expect(asked.length).toBe(1);
+    expect(outcome.pushed).toBe(true);
+    expect(await index.hasChanged("a.md", bytes("alpha"))).toBe(false);
+  });
+
+  it("never asks again once the URL is in the acknowledged list", async () => {
+    settings = { ...settings, acknowledgedPublicRepos: [settings.repoUrl] };
+    const { engine, asked, probed } = engineWith("public", false);
+    vault.put("a.md", "alpha");
+
+    const outcome = await engine.runCycle("manual");
+
+    expect(asked).toEqual([]);
+    expect(probed, "an acknowledged repo should not even be probed").toEqual([]);
+    expect(outcome.pushed).toBe(true);
+  });
+
+  it("does not warn for a private repo, and probes only once per session", async () => {
+    const { engine, asked, probed } = engineWith("private", false);
+    vault.put("a.md", "alpha");
+    await engine.runCycle("manual");
+    vault.put("b.md", "beta");
+    await engine.runCycle("manual");
+
+    expect(asked).toEqual([]);
+    expect(probed.length, "one API call per session, not per cycle").toBe(1);
+    expect(repo.pushes).toBe(2);
+  });
+
+  it("FAILS OPEN when visibility cannot be determined", async () => {
+    // The Contents-only token case. Sync must be completely unaffected.
+    const { engine, asked } = engineWith("unknown", false);
+    vault.put("a.md", "alpha");
+
+    const outcome = await engine.runCycle("manual");
+
+    expect(asked).toEqual([]);
+    expect(outcome.pushed).toBe(true);
+  });
+
+  it("FAILS OPEN when the host is not wired for the check at all", async () => {
+    // No deps supplied — headless runs, tests, and any future embedding.
+    const engine = newEngine();
+    vault.put("a.md", "alpha");
+
+    expect((await engine.runCycle("manual")).pushed).toBe(true);
+  });
+
+  it("does not re-ask on background cycles after being declined, but does on a manual one", async () => {
+    // Same rule as a locked vault: only user-initiated syncs may raise a dialog.
+    const { engine, asked } = engineWith("public", false);
+    vault.put("a.md", "alpha");
+
+    await engine.runCycle("manual");
+    expect(asked.length).toBe(1);
+
+    await engine.runCycle("interval");
+    await engine.runCycle("debounce");
+    expect(asked.length, "a background cycle must not pop a dialog").toBe(1);
+
+    await engine.runCycle("manual");
+    expect(asked.length, "asking the user again is fine when the USER asked").toBe(2);
+  });
+
+  it("recovers the held work on the next cycle once accepted", async () => {
+    let accept = false;
+    const engine = newEngine({
+      checkRepoVisibility: async () => "public",
+      confirmPublicRepo: async () => accept,
+    });
+    vault.put("a.md", "alpha");
+
+    await engine.runCycle("manual");
+    expect(repo.pushes).toBe(0);
+
+    accept = true;
+    const outcome = await engine.runCycle("manual");
+
+    expect(outcome.pushed).toBe(true);
+    expect(decoder.decode(await decryptBytes(await repo.readBlob("a.md.gpg"), vaultKey))).toBe("alpha");
+  });
+});
+
 describe("a cycle that commits nothing must not claim the notes are synced", () => {
   /**
    * The safety net for a missed stage, whatever its cause.
