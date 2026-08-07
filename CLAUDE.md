@@ -114,7 +114,16 @@ plaintext level using a **base snapshot**:
 - **isomorphic-git** for all git operations (clone/fetch/commit/push). No shelling
   out to a git binary — it doesn't exist on mobile. HTTP client:
   `isomorphic-git/http/web`. Auth via `onAuth` returning `{ username: token }`
-  (GitHub fine-grained PAT, HTTPS remotes only).
+  (GitHub fine-grained PAT, HTTPS remotes only). **The exact auth shape is verified
+  by `scripts/live-remote-check.mjs`, which probes all three plausible forms** —
+  `{username: token}`, `{username: 'x-access-token', password: token}` and
+  `{username: token, password: 'x-oauth-basic'}` — against a read-only ref listing.
+  Hardcode whichever the server accepts.
+- **Never hardcode the branch.** It is resolved from the server's symbolic HEAD via
+  `listServerRefs({ symrefs: true })` and cached per session. A repo whose default is
+  `master` would otherwise sync into a branch nobody looks at. The `defaultBranch`
+  setting is a fallback **only** for a repo with no commits, and a failed lookup is
+  never cached, so a device that first ran offline still resolves the real name later.
 - **node-diff3** for three-way merge.
 - **Obsidian API only for file I/O**: implement an `fs`-shaped adapter
   (`src/fsAdapter.ts`) over `app.vault.adapter` (DataAdapter) so isomorphic-git
@@ -126,7 +135,10 @@ plaintext level using a **base snapshot**:
 ## Security rules (non-negotiable)
 
 - Passphrase lives in a private field in memory only. Never in `data.json`, never
-  in logs, never in error messages. Optional auto-lock timer wipes it after N
+  in logs, never in error messages. **Route every error that reaches a Notice, a
+  console log or a pasteable script through `src/redact.ts`** — isomorphic-git builds
+  request URLs containing the auth token and quotes them back in error messages, so an
+  unredacted `e.message` leaks the PAT. Optional auto-lock timer wipes it after N
   minutes idle → next sync re-prompts.
 - Enforce passphrase strength at creation with **zxcvbn** (score ≥ 3), suggest
   diceware-style phrases. Be strict: the passphrase IS the security model.
@@ -167,7 +179,8 @@ plaintext level using a **base snapshot**:
 
 repo URL • auth token • device name • debounce seconds (45) • interval minutes (5) •
 excluded folders • trash-on-remote-delete (on) • auto-lock minutes (0 = off) •
-cors proxy (blank) • actions: Sync now, Lock, Change passphrase (re-wrap only, O(1)),
+cors proxy (blank) • default branch ("main", fallback for an empty repo only) •
+actions: Sync now, Lock, Change passphrase (re-wrap only, O(1)),
 Rekey vault (new master key + re-encrypt everything, compromise response), Compact
 history (squash all history to one commit + force-push, manual only, confirm dialog).
 
@@ -205,6 +218,21 @@ either a real remote or a local **smart-HTTP** server (`git http-backend`, or
 `npx git-http-server`). Everything up to the network boundary is covered offline by
 stubbing only `fetchRemote`/`push` (see `tests/syncEngine.test.ts`), including
 concurrent edits, edit-vs-delete, missing base snapshots and interrupted push.
-Wrong passphrase is covered in `tests/crypto.test.ts`. The remaining live-remote
-checks — auth, empty-repo first push, non-fast-forward rejection — must be run
-against a real private repo.
+Wrong passphrase is covered in `tests/crypto.test.ts`.
+
+`scripts/live-remote-check.mjs` covers the network boundary against a real private
+repo. It bundles `src/` with esbuild and drives the REAL `GitRepo` over a filesystem
+DataAdapter, so the shipping fs adapter, branch resolution, commit and push paths are
+what run. It probes the three auth shapes, prints the server's symref HEAD, and
+exercises: empty-remote fetch (capturing the error shape `isEmptyRemote()` must
+match), first push to a repo with no commits, a second device fetching, and
+non-fast-forward rejection plus recovery. `--cleanup` deletes the remote branch so it
+is rerunnable. All output is redacted and safe to paste.
+
+Bundling notes, both learned the hard way: mark dependencies `packages: "external"`
+(bundling CJS deps into ESM turns their internal `require()` into a throwing shim),
+and emit the bundle INSIDE the project so Node can resolve those externals by walking
+up to `node_modules`.
+
+**This covers the network boundary only.** The M1 acceptance gate remains two real
+Obsidian vaults syncing through a test repo.

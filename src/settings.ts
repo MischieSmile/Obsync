@@ -11,6 +11,8 @@ export interface ObsyncSettings {
   trashOnRemoteDelete: boolean; // default true
   autoLockMinutes: number;  // 0 = never
   corsProxy: string;        // optional, for mobile (M3)
+  /** Fallback only. The branch is normally resolved from the server's symbolic HEAD. */
+  defaultBranch: string;
 }
 
 export const DEFAULT_SETTINGS: ObsyncSettings = {
@@ -18,6 +20,7 @@ export const DEFAULT_SETTINGS: ObsyncSettings = {
   debounceSeconds: 45, intervalMinutes: 5,
   excludedFolders: [], trashOnRemoteDelete: true,
   autoLockMinutes: 0, corsProxy: "",
+  defaultBranch: "main",
 };
 
 /** Parse a number field, falling back to the default rather than storing NaN. */
@@ -83,6 +86,20 @@ export class ObsyncSettingTab extends PluginSettingTab {
           .setValue(settings.corsProxy)
           .onChange(async (v) => {
             settings.corsProxy = v.trim();
+            await save();
+          }));
+
+    new Setting(containerEl)
+      .setName("Default branch")
+      .setDesc(
+        "Only used for a repository with no commits yet. Otherwise the branch is taken " +
+        "from whatever the server reports as its default."
+      )
+      .addText((t) =>
+        t.setPlaceholder("main")
+          .setValue(settings.defaultBranch)
+          .onChange(async (v) => {
+            settings.defaultBranch = v.trim() || DEFAULT_SETTINGS.defaultBranch;
             await save();
           }));
 

@@ -6,8 +6,9 @@ import { createGitFs } from "./fsAdapter";
 import type { ObsyncSettings } from "./settings";
 
 export const SHADOW_DIR = ".obsidian/plugins/obsync/repo";
-export const BRANCH = "main";
 export const REMOTE = "origin";
+/** Used only when the server tells us nothing — i.e. a repo with no commits. */
+export const FALLBACK_BRANCH = "main";
 
 export type ChangeType = "add" | "modify" | "delete";
 export interface TreeChange {
@@ -36,9 +37,14 @@ export class GitRepo {
   private fs: ReturnType<typeof createGitFs>;
   private dir = "/";
 
+  private cachedBranch: string | null = null;
+
   constructor(private adapter: DataAdapter, private getSettings: () => ObsyncSettings) {
     this.fs = createGitFs(adapter, SHADOW_DIR);
   }
+
+  /** GitHub fine-grained PATs authenticate as the username over HTTPS Basic. */
+  private onAuth = () => ({ username: this.getSettings().authToken });
 
   private get common() {
     return { fs: this.fs, dir: this.dir };
@@ -50,10 +56,51 @@ export class GitRepo {
       ...this.common,
       http,
       remote: REMOTE,
-      // GitHub fine-grained PATs authenticate as the username over HTTPS Basic.
-      onAuth: () => ({ username: settings.authToken }),
+      onAuth: this.onAuth,
       ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),
     };
+  }
+
+  /**
+   * The branch to sync. Resolved from the server's symbolic HEAD rather than assumed,
+   * because a repo whose default is `master` (or anything else) would otherwise sync
+   * silently into a branch nobody looks at.
+   *
+   * The configured defaultBranch is only a fallback for a repo with no commits, and a
+   * failed lookup is never cached, so going online later still resolves the truth.
+   */
+  async branchName(): Promise<string> {
+    if (this.cachedBranch) return this.cachedBranch;
+
+    const settings = this.getSettings();
+    const fallback = settings.defaultBranch?.trim() || FALLBACK_BRANCH;
+    if (!settings.repoUrl) return fallback;
+
+    try {
+      const refs = await git.listServerRefs({
+        http,
+        url: settings.repoUrl,
+        onAuth: this.onAuth,
+        ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),
+        symrefs: true,
+        protocolVersion: 2,
+      });
+      const head = refs.find((ref) => ref.ref === "HEAD");
+      const target = head?.target;
+      if (target?.startsWith("refs/heads/")) {
+        this.cachedBranch = target.slice("refs/heads/".length);
+        return this.cachedBranch;
+      }
+    } catch {
+      // Offline, unauthorised, or a server that advertises no HEAD. Fall back without
+      // caching so a later attempt can still learn the real name.
+    }
+    return fallback;
+  }
+
+  /** Forget the resolved branch, e.g. after the remote URL changes. */
+  resetBranchCache(): void {
+    this.cachedBranch = null;
   }
 
   private author() {
@@ -70,9 +117,25 @@ export class GitRepo {
    */
   async ensureCloned(): Promise<void> {
     await this.ensureShadowDir();
+    const branch = await this.branchName();
+
     if (!(await this.adapter.exists(`${SHADOW_DIR}/.git`))) {
-      await git.init({ ...this.common, defaultBranch: BRANCH });
+      await git.init({ ...this.common, defaultBranch: branch });
+    } else if ((await this.headOid()) === null) {
+      // Repo exists but has no commits — it may have been initialised offline under
+      // the fallback name before we learned the server's. Safe to repoint HEAD.
+      const current = await git.currentBranch({ ...this.common });
+      if (current !== branch) {
+        await git.writeRef({
+          ...this.common,
+          ref: "HEAD",
+          value: `refs/heads/${branch}`,
+          symbolic: true,
+          force: true,
+        });
+      }
     }
+
     const { repoUrl } = this.getSettings();
     if (repoUrl) {
       await git.addRemote({ ...this.common, remote: REMOTE, url: repoUrl, force: true });
@@ -81,9 +144,10 @@ export class GitRepo {
 
   /** Fetch origin/BRANCH. Resolves null when the remote exists but has no commits. */
   async fetchRemote(): Promise<{ remoteOid: string | null; remoteMoved: boolean }> {
+    const branch = await this.branchName();
     const before = await this.remoteTrackingOid();
     try {
-      await git.fetch({ ...this.network, ref: BRANCH, singleBranch: true, tags: false });
+      await git.fetch({ ...this.network, ref: branch, singleBranch: true, tags: false });
     } catch (e) {
       // An empty remote has no refs to advertise. Not an error on first run.
       if (isEmptyRemote(e)) return { remoteOid: null, remoteMoved: false };
@@ -95,7 +159,7 @@ export class GitRepo {
 
   /** oid of refs/remotes/origin/BRANCH, or null before the first successful fetch. */
   async remoteTrackingOid(): Promise<string | null> {
-    return this.tryResolve(`refs/remotes/${REMOTE}/${BRANCH}`);
+    return this.tryResolve(`refs/remotes/${REMOTE}/${await this.branchName()}`);
   }
 
   async headOid(): Promise<string | null> {
@@ -133,8 +197,9 @@ export class GitRepo {
     if (localOid === remoteOid) return true;
     if (localOid !== null && !(await this.isAncestor(localOid, remoteOid))) return false;
 
-    await git.writeRef({ ...this.common, ref: `refs/heads/${BRANCH}`, value: remoteOid, force: true });
-    await git.checkout({ ...this.common, ref: BRANCH, force: true });
+    const branch = await this.branchName();
+    await git.writeRef({ ...this.common, ref: `refs/heads/${branch}`, value: remoteOid, force: true });
+    await git.checkout({ ...this.common, ref: branch, force: true });
     return true;
   }
 
@@ -154,8 +219,9 @@ export class GitRepo {
    * content; the caller re-encrypts from the vault immediately afterwards.
    */
   async resetTo(oid: string): Promise<void> {
-    await git.writeRef({ ...this.common, ref: `refs/heads/${BRANCH}`, value: oid, force: true });
-    await git.checkout({ ...this.common, ref: BRANCH, force: true });
+    const branch = await this.branchName();
+    await git.writeRef({ ...this.common, ref: `refs/heads/${branch}`, value: oid, force: true });
+    await git.checkout({ ...this.common, ref: branch, force: true });
   }
 
   /**
@@ -267,8 +333,18 @@ export class GitRepo {
   }
 
   async push(force = false): Promise<void> {
-    const result = await git.push({ ...this.network, ref: BRANCH, force });
+    const result = await git.push({ ...this.network, ref: await this.branchName(), force });
     if (result.error) throw new Error(`Push rejected: ${result.error}`);
+  }
+
+  /**
+   * Delete the synced branch on the remote. Not used by the plugin; it exists so
+   * scripts/live-remote-check.mjs can reset the test repo between runs without
+   * reimplementing the fs adapter.
+   */
+  async deleteRemoteBranch(): Promise<void> {
+    const result = await git.push({ ...this.network, ref: await this.branchName(), delete: true });
+    if (result.error) throw new Error(`Delete rejected: ${result.error}`);
   }
 
   /** M4. Squash all history into a single commit and force-push. */

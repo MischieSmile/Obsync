@@ -8,6 +8,7 @@ import {
 import type { GitRepo } from "./git";
 import type { HashIndex } from "./hashIndex";
 import { conflictFileName, mergeNote } from "./merge";
+import { describeError } from "./redact";
 import type { ObsyncSettings } from "./settings";
 
 export const CIPHER_SUFFIX = ".gpg";
@@ -116,7 +117,7 @@ export class SyncEngine {
     try {
       await this.runCycle(reason);
     } catch (e) {
-      this.deps.notify(`Obsync: sync failed — will retry. ${describe(e)}`);
+      this.deps.notify(`Obsync: sync failed — will retry. ${this.describe(e)}`);
     } finally {
       this.running = false;
       if (this.queued) {
@@ -362,6 +363,11 @@ export class SyncEngine {
     await this.deps.repo.squashAllHistory();
   }
 
+  /** Notices must never carry the auth token, which git errors quote back in URLs. */
+  private describe(e: unknown): string {
+    return describeError(e, [this.settings.authToken]);
+  }
+
   private isSyncable(path: string): boolean {
     if (path.startsWith(".obsidian/") || path.startsWith(".trash/")) return false;
     if (path.endsWith(CIPHER_SUFFIX)) return false;
@@ -382,7 +388,4 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-function describe(e: unknown): string {
-  // Never surface the passphrase or decrypted content in a notice.
-  return e instanceof Error ? e.message : String(e);
-}
+

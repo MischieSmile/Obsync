@@ -3,6 +3,7 @@ import zxcvbn from "zxcvbn";
 import { PassphraseSession, type PassphrasePrompt } from "./crypto";
 import { GitRepo } from "./git";
 import { HashIndex } from "./hashIndex";
+import { describeError } from "./redact";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
 import { SyncEngine, type VaultIO } from "./syncEngine";
 
@@ -66,7 +67,8 @@ export default class ObsyncPlugin extends Plugin {
         await this.engine.startupSync(); // fetch -> verify passphrase -> merge -> push leftovers
       } catch (e) {
         new Notice("Obsync: working offline — will sync when possible.");
-        console.error("Obsync startup sync failed", e);
+        // Redacted: git errors quote the request URL, which carries the auth token.
+        console.error("Obsync startup sync failed:", describeError(e, [this.settings.authToken]));
       }
       this.engine.startScheduler(); // debounce + safety interval
     });
@@ -83,7 +85,7 @@ export default class ObsyncPlugin extends Plugin {
     try {
       await this.engine.compactHistory();
     } catch (e) {
-      new Notice(`Obsync: ${e instanceof Error ? e.message : String(e)}`);
+      new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
     }
   }
 

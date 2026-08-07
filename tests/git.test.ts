@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { GitRepo, SHADOW_DIR } from "../src/git";
+import { FALLBACK_BRANCH, GitRepo, SHADOW_DIR } from "../src/git";
 import { DEFAULT_SETTINGS, type ObsyncSettings } from "../src/settings";
 import { asDataAdapter, FakeAdapter } from "./fakeAdapter";
 
@@ -181,6 +181,52 @@ describe("ancestry and fast-forward", () => {
     const repo = newRepo();
     await repo.ensureCloned();
     expect(await repo.fastForwardIfPossible()).toBe(false);
+  });
+});
+
+describe("branch resolution", () => {
+  it("falls back to the configured default branch with no remote", async () => {
+    settings = { ...settings, defaultBranch: "trunk" };
+    expect(await newRepo().branchName()).toBe("trunk");
+  });
+
+  it("falls back to main when the setting is blank", async () => {
+    settings = { ...settings, defaultBranch: "  " };
+    expect(await newRepo().branchName()).toBe(FALLBACK_BRANCH);
+  });
+
+  it("does not cache a fallback, so a later lookup can still resolve", async () => {
+    // Offline first run must not pin the wrong name forever.
+    const repo = newRepo();
+    settings = { ...settings, defaultBranch: "first" };
+    expect(await repo.branchName()).toBe("first");
+    settings = { ...settings, defaultBranch: "second" };
+    expect(await repo.branchName()).toBe("second");
+  });
+
+  it("initialises the local branch under the resolved name", async () => {
+    settings = { ...settings, defaultBranch: "trunk" };
+    const repo = newRepo();
+    await repo.ensureCloned();
+    await repo.writeWorkingFile("a.md.gpg", bytes("x"));
+    await repo.commitAll("first");
+    expect(await repo.headOid()).not.toBeNull();
+  });
+
+  it("repoints an empty repo when the resolved branch changes", async () => {
+    settings = { ...settings, defaultBranch: "main" };
+    const repo = newRepo();
+    await repo.ensureCloned();
+
+    // Learned later that the server actually uses "master".
+    settings = { ...settings, defaultBranch: "master" };
+    await repo.ensureCloned();
+
+    await repo.writeWorkingFile("a.md.gpg", bytes("x"));
+    await repo.commitAll("first");
+    // The commit must land on the new name, not the one we guessed while offline.
+    expect(await repo.headOid()).not.toBeNull();
+    expect(await fake.exists(`${SHADOW_DIR}/.git/refs/heads/master`)).toBe(true);
   });
 });
 
