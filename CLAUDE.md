@@ -799,10 +799,11 @@ than written into existence. Mechanics live in `RELEASING.md`.
    leaked key, and it is deliberately absent rather than present-and-broken.
 2. ~~**`Compact history` is a command but not a settings action.**~~ **Fixed** — it is
    now in the settings Actions section alongside the three new operations.
-3. **`0.1.0` is already tagged, so it cannot be the first release version.** That tag is
-   the historical marker described below. `manifest.json`, `package.json` and
-   `versions.json` all currently say `0.1.0` and agree with each other, so the bump has
-   to move all three together.
+3. ~~**`0.1.0` is already tagged, so it cannot be the first release version.**~~
+   **RESOLVED 2026-08-08: the first release is `0.2.0`**, and all three files were bumped
+   together. `versions.json` deliberately no longer lists `0.1.0` — it maps a version to
+   a minimum app version, and advertising one with no downloadable release points
+   Obsidian at something that does not exist.
 4. ~~**Desktop has had no full acceptance run since the bundle changed substantially.**~~
    **DISCHARGED 2026-08-08** by the two-vault run recorded under "Desktop acceptance
    run" below, which also validated the README on a fresh install. "No reason to think
@@ -825,6 +826,18 @@ the first actual release gets its own version and tag.
 
 Tag naming, when that happens: the tag must equal `manifest.json`'s `version` exactly,
 with **no `v` prefix** — Obsidian's installer and BRAT both require this.
+
+**Decided 2026-08-08 — Path A, BRAT beta first, at version `0.2.0`.** The pre-release
+status lives on the GitHub release's flag, not as a `-beta.N` suffix in the manifest:
+that is what BRAT and the directory actually read, a suffix risks tooling that expects a
+plain semver there, and it would force a second bump to `0.2.0` for nothing. Mechanics
+and the current checklist state are in `RELEASING.md`.
+
+**Remaining before the tag: an Android smoke test on the current bundle.** The staging
+fix, the `applyRemoteContent` index fix, the public-repo probe, the recovery-key-at-
+creation offer and the auto-lock arming fix all landed after the last on-device session.
+None is Android-specific — which is exactly the reasoning the desktop acceptance run
+just disproved.
 
 ## Milestones
 

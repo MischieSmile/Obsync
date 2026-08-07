@@ -53,6 +53,48 @@ innocuous name, or put it in an [excluded folder](#settings).
 - **Deletes carefully.** A note deleted on another device goes to your vault's `.trash`
   by default rather than disappearing.
 
+## Installing
+
+Obsync is **not in the Obsidian community plugin directory yet** (see [Platform
+status](#platform-status) for why: iOS is untested, and the directory would offer it to
+iOS users on day one). Until it is, install it as a beta through BRAT.
+
+### Install with BRAT (recommended)
+
+[BRAT](https://github.com/TfTHacker/obsidian42-brat) installs plugins straight from a
+GitHub repository and keeps them updated.
+
+1. In Obsidian, open **Settings → Community plugins**, turn off Restricted mode if it is
+   on, then **Browse**, search for **BRAT**, and install and enable it.
+2. Open the command palette and run **BRAT: Add a beta plugin for testing**.
+3. Paste this repository's URL:
+   ```
+   https://github.com/MischieSmile/Obsync
+   ```
+4. Leave the version as **Latest** and confirm. BRAT downloads the release and enables
+   Obsync for you.
+5. Check **Settings → Community plugins** — Obsync should be listed and enabled.
+
+BRAT will offer updates as new releases are published. To update everything it manages,
+run **BRAT: Check for updates to all beta plugins**.
+
+### Install manually
+
+If you would rather not add BRAT:
+
+1. Download `main.js`, `manifest.json` and `styles.css` from the
+   [latest release](https://github.com/MischieSmile/Obsync/releases).
+2. Create the folder `<your vault>/.obsidian/plugins/obsync/` and put all three files
+   in it. Those three files are the entire plugin.
+3. Restart Obsidian, then enable **Obsync** under **Settings → Community plugins**.
+
+Manual installs do not auto-update; repeat the steps to upgrade.
+
+### From the community directory
+
+*Pending.* Once iOS has been tested and the beta has had real use, Obsync will be
+submitted to the community directory and this will become the one-click path.
+
 ## Setup
 
 You need three things: an empty private repository, an access token, and a passphrase.
@@ -340,7 +382,7 @@ re-encrypted, old ciphertext force-pushed out of history.
 
 | Platform | Status |
 | --- | --- |
-| Desktop (Windows/macOS/Linux) | Working; verified with a two-vault acceptance run |
+| Desktop (Windows/macOS/Linux) | Working; verified end to end with a two-vault acceptance run |
 | Android | **Verified on real hardware** — sync, merge, conflicts, history rewrite |
 | iOS | **Not tested.** No known blocker, but nobody has run it |
 
