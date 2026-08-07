@@ -1,5 +1,12 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { PassphraseSession, decryptBytes, encryptBytes } from "../src/crypto";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  PassphraseSession,
+  decryptBytes,
+  encryptBytes,
+  generateMasterKey,
+  wrapMasterKey,
+  type VaultKey,
+} from "../src/crypto";
 import { GitRepo } from "../src/git";
 import { HashIndex } from "../src/hashIndex";
 import { DEFAULT_SETTINGS, type ObsyncSettings } from "../src/settings";
@@ -76,10 +83,20 @@ let index: HashIndex;
 let settings: ObsyncSettings;
 let notices: string[];
 
+const vaultKey: VaultKey = generateMasterKey();
+let wrappedKey: Uint8Array;
+
+beforeAll(async () => {
+  // Argon2 is deliberately expensive; pay it once for the whole suite.
+  wrappedKey = await wrapMasterKey(vaultKey, PASSPHRASE);
+}, 30_000);
+
 function newEngine() {
   const session = new PassphraseSession({} as never);
+  // A shared key blob, as every device of one vault would see. Without this each
+  // engine would mint its own master key and read nothing the previous one wrote.
   session.configure(
-    { read: async () => null, write: async () => {} },
+    { read: async () => wrappedKey, write: async () => {} },
     { ask: async () => PASSPHRASE }
   );
   return new SyncEngine({
@@ -111,7 +128,7 @@ async function makeRemoteCommit(
 ): Promise<string> {
   for (const [path, content] of Object.entries(files)) {
     if (content === null) await repo.deleteWorkingFile(`${path}.gpg`);
-    else await repo.writeWorkingFile(`${path}.gpg`, await encryptBytes(bytes(content), PASSPHRASE));
+    else await repo.writeWorkingFile(`${path}.gpg`, await encryptBytes(bytes(content), vaultKey));
   }
   const oid = (await repo.commitAll("remote"))!;
   if (restoreTo) await repo.resetTo(restoreTo);
@@ -130,7 +147,7 @@ describe("local changes", () => {
     expect(repo.pushes).toBe(1);
 
     const blob = await repo.readBlob("Notes/Ideas.md.gpg");
-    expect(decoder.decode(await decryptBytes(blob, PASSPHRASE))).toBe("# Ideas\n");
+    expect(decoder.decode(await decryptBytes(blob, vaultKey))).toBe("# Ideas\n");
   });
 
   it("stores no plaintext in the shadow repo", async () => {
@@ -166,7 +183,7 @@ describe("local changes", () => {
     const outcome = await newEngine().runCycle("manual");
 
     expect(outcome.changed).toBe(1);
-    expect(decoder.decode(await decryptBytes(await repo.readBlob("b.md.gpg"), PASSPHRASE))).toBe("beta edited");
+    expect(decoder.decode(await decryptBytes(await repo.readBlob("b.md.gpg"), vaultKey))).toBe("beta edited");
   });
 
   it("propagates a local deletion, including one made while closed", async () => {

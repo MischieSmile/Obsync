@@ -1,4 +1,10 @@
-import { encryptBytes, decryptBytes, type PassphraseSession } from "./crypto";
+import {
+  VAULT_KEY_PATH,
+  encryptBytes,
+  decryptBytes,
+  type PassphraseSession,
+  type VaultKey,
+} from "./crypto";
 import type { GitRepo } from "./git";
 import type { HashIndex } from "./hashIndex";
 import { conflictFileName, mergeNote } from "./merge";
@@ -141,24 +147,24 @@ export class SyncEngine {
       pushed: false,
     };
 
-    // Fetch BEFORE unlocking. The check blob lives in the remote tip, and a device
-    // joining an existing vault has none locally yet — verifying first would find no
-    // blob, fall into "create" mode, and silently accept any passphrase.
+    // Fetch BEFORE unlocking. The wrapped key lives in the remote tip, and a device
+    // joining an existing vault has none locally yet — unlocking first would find no
+    // blob, fall into "create" mode, and mint a SECOND master key nobody else has.
     await repo.ensureCloned();
     const { remoteOid } = await repo.fetchRemote();
 
-    // Only now can the passphrase be checked against the real blob, still BEFORE any
-    // decrypted bytes can reach the vault.
-    const passphrase = await session.ensureUnlocked();
+    // Only now can the passphrase be checked, by unwrapping the real key blob, still
+    // BEFORE any decrypted bytes can reach the vault.
+    const vaultKey = await session.ensureUnlocked();
     const localHead = await repo.headOid();
 
     if (remoteOid && remoteOid !== localHead) {
-      const applied = await this.integrateRemote(localHead, remoteOid, passphrase, outcome);
+      const applied = await this.integrateRemote(localHead, remoteOid, vaultKey, outcome);
       outcome.pulled = applied;
     }
 
     // Encrypt local work AFTER integrating, so merged content is what gets committed.
-    const { changed, deleted } = await this.stageLocalChanges(passphrase, outcome);
+    const { changed, deleted } = await this.stageLocalChanges(vaultKey, outcome);
     outcome.changed = changed.length;
     outcome.deleted = deleted.length;
 
@@ -207,7 +213,7 @@ export class SyncEngine {
   private async integrateRemote(
     localHead: string | null,
     remoteOid: string,
-    passphrase: string,
+    vaultKey: VaultKey,
     outcome: SyncOutcome
   ): Promise<number> {
     const { repo, index } = this.deps;
@@ -229,7 +235,7 @@ export class SyncEngine {
       if (!blob) continue;
       // A decryption failure here must not reach the vault; let it propagate so the
       // cycle aborts before writing anything further.
-      const remoteBytes = await decryptBytes(blob, passphrase);
+      const remoteBytes = await decryptBytes(blob, vaultKey);
 
       if (await this.applyRemoteContent(notePath, remoteBytes, outcome)) applied++;
     }
@@ -319,7 +325,7 @@ export class SyncEngine {
    * Compares plaintext hashes, so unchanged notes are never re-encrypted.
    */
   private async stageLocalChanges(
-    passphrase: string,
+    vaultKey: VaultKey,
     _outcome: SyncOutcome
   ): Promise<{ changed: { path: string; plaintext: Uint8Array }[]; deleted: string[] }> {
     const { vault, repo, index } = this.deps;
@@ -330,7 +336,7 @@ export class SyncEngine {
     for (const path of present) {
       const plaintext = await vault.read(path);
       if (!(await index.hasChanged(path, plaintext))) continue;
-      const ciphertext = await encryptBytes(plaintext, passphrase);
+      const ciphertext = await encryptBytes(plaintext, vaultKey);
       await repo.writeWorkingFile(path + CIPHER_SUFFIX, ciphertext);
       changed.push({ path, plaintext });
     }
@@ -365,7 +371,7 @@ export class SyncEngine {
 
 /** "Notes/Ideas.md.gpg" -> "Notes/Ideas.md"; null for anything not a synced blob. */
 function toNotePath(repoPath: string): string | null {
-  if (repoPath === ".vault-check.gpg") return null;
+  if (repoPath === VAULT_KEY_PATH) return null;
   if (!repoPath.endsWith(CIPHER_SUFFIX)) return null;
   return repoPath.slice(0, -CIPHER_SUFFIX.length);
 }

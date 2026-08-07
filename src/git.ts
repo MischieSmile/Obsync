@@ -1,7 +1,7 @@
 import * as git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import type { DataAdapter } from "obsidian";
-import { CHECK_BLOB_PATH, type CheckBlobStore } from "./crypto";
+import { VAULT_KEY_PATH, type VaultKeyStore } from "./crypto";
 import { createGitFs } from "./fsAdapter";
 import type { ObsyncSettings } from "./settings";
 
@@ -159,21 +159,21 @@ export class GitRepo {
   }
 
   /**
-   * The check blob, read from the remote tip when we have one so a second device
-   * verifies against what the vault was actually created with, not its own empty repo.
+   * The wrapped master key, read from the remote tip when we have one so a second
+   * device unwraps what the vault was actually created with, not its own empty repo.
    */
-  checkBlobStore(): CheckBlobStore {
+  vaultKeyStore(): VaultKeyStore {
     return {
       read: async () => {
         const remoteOid = await this.remoteTrackingOid();
         if (remoteOid) {
-          const fromRemote = await this.readBlobIfPresent(CHECK_BLOB_PATH, remoteOid);
+          const fromRemote = await this.readBlobIfPresent(VAULT_KEY_PATH, remoteOid);
           if (fromRemote) return fromRemote;
         }
-        return this.readBlobIfPresent(CHECK_BLOB_PATH);
+        return this.readBlobIfPresent(VAULT_KEY_PATH);
       },
       write: async (blob) => {
-        await this.writeWorkingFile(CHECK_BLOB_PATH, blob);
+        await this.writeWorkingFile(VAULT_KEY_PATH, blob);
       },
     };
   }

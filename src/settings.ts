@@ -156,7 +156,11 @@ export class ObsyncSettingTab extends PluginSettingTab {
           new Notice("Obsync: passphrase forgotten.");
         }));
 
-    // Change passphrase (rotation) and Compact history are M4; they are deliberately
-    // absent rather than present-and-broken.
+    // M4, deliberately absent rather than present-and-broken:
+    //  - Change passphrase: re-wrap the master key, O(1). Its UI must say plainly that
+    //    it does NOT protect data if the old passphrase AND the repo were both
+    //    compromised — that attacker already holds the master key.
+    //  - Rekey vault: new master key + re-encrypt everything. The compromise response.
+    //  - Compact history: squash + force-push.
   }
 }

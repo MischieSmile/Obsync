@@ -12,12 +12,24 @@ deliberately no keypair: one strong passphrase, typed on each device, is the ent
 key-management story. This was an explicit design decision — simplicity and
 recoverability over the write-only-device property that asymmetric would give.
 
+The passphrase does not encrypt notes directly. A random **256-bit master key** is
+generated once per vault and encrypts every note; that master key is itself encrypted
+under the passphrase and stored as `.vault-key.gpg` at repo root. This is **key
+wrapping**, and it exists because the passphrase KDF is deliberately expensive:
+derived per file it cost ~80 ms *each* (measured), so a 2,000-note vault took minutes
+to encrypt and every rotation re-encrypted everything. Worse, the security was
+illusory — an attacker only has to attack one file, so we paid N× the cost for 1× the
+strength. Wrapping pays the KDF **once per unlock** (~130 ms) and encrypts notes with
+the master key directly at ~0.1 ms each.
+
 ## How it works (the pipeline)
 
-1. **Startup / app resume**: prompt for passphrase (memory only, never persisted) →
-   verify it by decrypting a known check blob (`.vault-check.gpg`) in the repo →
-   pull → decrypt changed blobs into the vault → merge → push any local leftovers
-   from a previous session.
+1. **Startup / app resume**: fetch FIRST, then prompt for passphrase (memory only,
+   never persisted) → unwrap the master key from `.vault-key.gpg` → decrypt changed
+   blobs into the vault → merge → push any local leftovers from a previous session.
+   Fetch must precede the prompt: a device joining an existing vault has no key blob
+   locally yet, and unlocking first would find none, fall into "create" mode, and
+   mint a SECOND master key that no other device has.
 2. **Steady state**: file watcher marks notes dirty → after an idle debounce
    (default 45 s, setting) or a safety-net interval (default 5 min, setting), run a
    sync cycle.
@@ -25,8 +37,8 @@ recoverability over the write-only-device property that asymmetric would give.
    a. Diff the **plaintext hash index** to find actually-changed notes (ciphertext is
       non-deterministic, so NEVER re-encrypt unchanged files — it would make every
       file look modified to git on every cycle).
-   b. Encrypt changed notes (OpenPGP symmetric, binary format, max S2K iteration
-      count) into the **shadow repo** working tree.
+   b. Encrypt changed notes with the master key (binary format, no password packet)
+      into the **shadow repo** working tree.
    c. Fetch. Fast-forward if possible. If both sides changed → merge (below).
    d. Commit everything as ONE commit: `sync <ISO-time> (<n> changed, <m> deleted) [<device-name>]`.
    e. Push.
@@ -72,17 +84,33 @@ plaintext level using a **base snapshot**:
   knowingly not hidden in v1 — document this in README. Filename encryption is a
   possible v2 behind a setting; do not build it now.
 - `.obsidian/` is never synced. `excludedFolders` setting skips additional folders.
-- `.vault-check.gpg` at repo root: a fixed known string (`obsync-check-v1`)
-  encrypted with the passphrase. Created on first push; decrypted on every
-  passphrase entry to distinguish "wrong passphrase" from "corrupted data" BEFORE
-  touching the vault.
+- `.vault-key.gpg` at repo root: the master key encrypted under the passphrase with
+  Argon2id. Created on first push. **Unwrapping it IS the passphrase check** — there
+  is no separate check blob. Failure to unwrap is the wrong-passphrase signal, and it
+  happens BEFORE anything touches the vault. A blob that decrypts but isn't 32 bytes
+  is corruption, not a bad passphrase, and must not trigger a re-prompt loop.
+- Notes carry **no password packet** — they are encrypted to the master key as a
+  session key. Holding the passphrase without the key blob decrypts nothing, which is
+  what makes "Rekey vault" below a real containment action.
 
 ## Tech stack & constraints
 
 - **TypeScript**, bundled to a single `main.js` with **esbuild** (config included).
   Standard Obsidian plugin structure: `manifest.json`, `main.js`, `styles.css`.
-- **openpgp** (OpenPGP.js v5+): `encrypt({ passwords: [p], format: 'binary', config: { s2kIterationCountByte: 255 } })`.
-  Pure JS — works on mobile.
+- **openpgp** (OpenPGP.js **v6+**; v5 is deprecated upstream and gets no security
+  patches). Two distinct calls:
+  - wrap the master key: `encrypt({ passwords: [p], format: 'binary', config: { s2kType: enums.s2k.argon2, s2kArgon2Params: ARGON2_PARAMS } })`
+  - encrypt a note: `encrypt({ sessionKey: { data: masterKey, algorithm: 'aes256' }, format: 'binary' })`,
+    decrypt with `sessionKeys`.
+  **Argon2id parameters: `passes: 3, parallelism: 4, memoryExponent: 16` (64 MiB)** —
+  RFC 9106's second recommended profile, also the OpenPGP.js default. Chosen with
+  mobile in mind: OpenPGP.js allocates a fixed ~65 MB `WebAssembly.Memory` for Argon2
+  regardless of this setting, so 32 MiB would halve the work factor while leaving peak
+  memory unchanged. ~130 ms desktop, expect 0.4-0.7 s on phones — once per unlock.
+  Changing these parameters is a format change: older builds cannot read the new blob.
+  Pure JS with the Argon2 WASM embedded as base64 in the default browser build, so it
+  works offline and under Obsidian's CSP. Do NOT switch to `openpgp/lightweight`,
+  which lazy-loads that WASM over the network.
 - **isomorphic-git** for all git operations (clone/fetch/commit/push). No shelling
   out to a git binary — it doesn't exist on mobile. HTTP client:
   `isomorphic-git/http/web`. Auth via `onAuth` returning `{ username: token }`
@@ -104,8 +132,24 @@ plaintext level using a **base snapshot**:
   diceware-style phrases. Be strict: the passphrase IS the security model.
 - Wrong passphrase on pull must throw, be caught, and re-prompt — never write
   failed/partial decryption output into the vault.
-- Passphrase rotation = decrypt all, re-encrypt all, squash to one commit,
-  force-push, with a progress bar. Explicit settings action, clearly warned.
+- **Two distinct rotation operations. Do not conflate them.**
+  - **Change passphrase** (M4) — re-wrap the existing master key under a new
+    passphrase and rewrite `.vault-key.gpg`. **O(1)**: one Argon2 run, one small blob,
+    one commit. No note is touched and no note needs re-encrypting.
+    **This does NOT protect data if the old passphrase and the repo were both
+    compromised.** An attacker who once held both already unwrapped the master key,
+    and that key still decrypts every note, including everything pushed afterwards.
+    Changing the passphrase only closes off someone who has the passphrase but has
+    *not* yet obtained a copy of the repo. Say this plainly in the UI — a user who
+    believes otherwise will skip the operation they actually need.
+  - **Rekey vault** (compromise response) — generate a NEW master key, decrypt every
+    note with the old key, re-encrypt with the new one, write a new `.vault-key.gpg`,
+    squash to a single commit and force-push, with a progress bar. **O(n)** and the
+    only operation that revokes a leaked master key. Force-pushing a squash is what
+    removes the old ciphertext from the remote's history — without it the old blobs
+    remain readable with the old key. Every other device must re-enter the passphrase
+    and will re-download everything. Explicit settings action, clearly warned,
+    separate from Change passphrase.
 
 ## Module map (skeletons exist in src/ — implement them, keep the interfaces)
 
@@ -123,8 +167,9 @@ plaintext level using a **base snapshot**:
 
 repo URL • auth token • device name • debounce seconds (45) • interval minutes (5) •
 excluded folders • trash-on-remote-delete (on) • auto-lock minutes (0 = off) •
-cors proxy (blank) • actions: Sync now, Change passphrase, Compact history
-(squash all history to one commit + force-push, manual only, confirm dialog).
+cors proxy (blank) • actions: Sync now, Lock, Change passphrase (re-wrap only, O(1)),
+Rekey vault (new master key + re-encrypt everything, compromise response), Compact
+history (squash all history to one commit + force-push, manual only, confirm dialog).
 
 ## Commands (command palette)
 
@@ -132,17 +177,34 @@ cors proxy (blank) • actions: Sync now, Change passphrase, Compact history
 
 ## Milestones — build in this order
 
-1. **M1 Desktop happy path**: passphrase modal + check blob, encrypt/decrypt,
+1. **M1 Desktop happy path**: passphrase modal + wrapped master key, encrypt/decrypt,
    hash index, shadow repo, clone/pull/commit/push, pull-on-start, debounce,
    Sync-now command. Two desktop vaults syncing through a test repo.
 2. **M2 Merge**: base snapshots, diff3, conflict files, deletion handling, trash.
 3. **M3 Mobile**: fs adapter edge cases, resume-triggered sync, CORS proxy setting.
-4. **M4 Polish**: auto-lock, passphrase rotation, compact history, README.
+4. **M4 Polish**: auto-lock, Change passphrase (re-wrap), Rekey vault, compact
+   history, README.
 
 ## Testing notes
 
 Unit-test `hashIndex`, `merge`, and `crypto` round-trips with vitest (pure logic,
-no Obsidian). For integration, use two local checkouts + a bare repo
-(`git init --bare /tmp/test-remote.git`) as the remote — isomorphic-git can push
-to it over the fs adapter in tests. Simulate: concurrent edits to the same note,
-edit-vs-delete, wrong passphrase, interrupted push.
+no Obsidian). Modules import Obsidian types with `import type` so nothing pulls the
+real package in at runtime; the one runtime import (`settings.ts` needs the `Setting`
+class) is served by `tests/obsidianStub.ts` via a vitest alias, because the `obsidian`
+package ships type declarations with NO runtime entry point.
+
+`tests/fakeAdapter.ts` is an in-memory DataAdapter that reproduces the three
+behaviours the fs adapter papers over (stat resolves null, list returns full paths,
+write does not create parents) plus fault injection. Real isomorphic-git runs against
+it, so init/add/commit/diff/reset are covered for real rather than mocked.
+
+**A bare repo on disk CANNOT stand in for a remote.** isomorphic-git speaks only
+HTTP(S) — there is no `file://` transport — so `git init --bare` + push over the fs
+adapter does not work, contrary to what this file used to say. Fetch and push need
+either a real remote or a local **smart-HTTP** server (`git http-backend`, or
+`npx git-http-server`). Everything up to the network boundary is covered offline by
+stubbing only `fetchRemote`/`push` (see `tests/syncEngine.test.ts`), including
+concurrent edits, edit-vs-delete, missing base snapshots and interrupted push.
+Wrong passphrase is covered in `tests/crypto.test.ts`. The remaining live-remote
+checks — auth, empty-repo first push, non-fast-forward rejection — must be run
+against a real private repo.

@@ -1,12 +1,32 @@
 import * as openpgp from "openpgp";
 import type ObsyncPlugin from "./main";
 
-export const CHECK_BLOB_PATH = ".vault-check.gpg";
-export const CHECK_PLAINTEXT = "obsync-check-v1";
+/** The wrapped master key at repo root. Unwrapping it IS the passphrase check. */
+export const VAULT_KEY_PATH = ".vault-key.gpg";
+
+export const MASTER_KEY_BYTES = 32;
+const SYMMETRIC_ALGORITHM = "aes256" as const;
 
 /**
- * The passphrase was rejected: either genuinely wrong, or the blob was produced by a
- * different passphrase. Callers re-prompt. NEVER let this reach a vault write.
+ * Argon2id parameters for wrapping the master key (RFC 9106's second recommended
+ * profile, which is also OpenPGP.js's default). Cost is paid ONCE per unlock, not
+ * per file, so this can be expensive without affecting sync throughput.
+ *
+ * Chosen with mobile in mind: 64 MiB is the peak either way, because OpenPGP.js
+ * allocates a fixed ~65 MB WebAssembly.Memory for Argon2 regardless of this setting.
+ * Dropping to 32 MiB would halve the work factor while leaving peak memory unchanged.
+ * Measured at ~130 ms on desktop; expect roughly 0.4-0.7 s on phone hardware.
+ */
+export const ARGON2_PARAMS = { passes: 3, parallelism: 4, memoryExponent: 16 } as const;
+
+const WRAP_CONFIG: openpgp.PartialConfig = {
+  s2kType: openpgp.enums.s2k.argon2,
+  s2kArgon2Params: { ...ARGON2_PARAMS },
+};
+
+/**
+ * The passphrase failed to unwrap the master key: either genuinely wrong, or the key
+ * blob belongs to a different vault. Callers re-prompt. NEVER let this reach a vault write.
  */
 export class WrongPassphraseError extends Error {
   constructor(message = "Wrong passphrase") {
@@ -16,81 +36,117 @@ export class WrongPassphraseError extends Error {
 }
 
 /**
- * The passphrase decrypted the check blob, but the plaintext wasn't ours. The repo is
- * damaged or isn't an Obsync repo. Re-prompting would be pointless and destructive, so
- * this is deliberately distinct from WrongPassphraseError.
+ * Data that cannot be read at all: not a parseable OpenPGP message, a key blob of the
+ * wrong size, or a note that the current master key does not open (for example one
+ * left behind by a vault that was rekeyed). Re-prompting cannot help.
  */
 export class CorruptedVaultError extends Error {
-  constructor(message = "Vault check blob is corrupted or not an Obsync repo") {
+  constructor(message = "Data is corrupted or was encrypted with a different key") {
     super(message);
     this.name = "CorruptedVaultError";
   }
 }
 
-/** Symmetric OpenPGP encryption. Binary format, max S2K iterations. */
-export async function encryptBytes(plaintext: Uint8Array, passphrase: string): Promise<Uint8Array> {
-  const message = await openpgp.createMessage({ binary: plaintext });
+/** The symmetric key every note is encrypted with. Lives in memory only. */
+export interface VaultKey {
+  readonly data: Uint8Array;
+}
+
+function sessionKey(key: VaultKey) {
+  return { data: key.data, algorithm: SYMMETRIC_ALGORITHM };
+}
+
+/** A fresh random master key. Generated once per vault (and again on rekey). */
+export function generateMasterKey(): VaultKey {
+  return { data: crypto.getRandomValues(new Uint8Array(MASTER_KEY_BYTES)) };
+}
+
+/**
+ * Encrypt the master key under the passphrase. This is the ONLY place the passphrase
+ * is used, and the only place the expensive KDF runs.
+ */
+export async function wrapMasterKey(key: VaultKey, passphrase: string): Promise<Uint8Array> {
   return (await openpgp.encrypt({
-    message,
+    message: await openpgp.createMessage({ binary: key.data }),
     passwords: [passphrase],
     format: "binary",
-    // 255 is the maximum iteration count exponent; the passphrase is the whole
-    // security model, so make offline guessing as expensive as the format allows.
-    config: { s2kIterationCountByte: 255 },
+    config: WRAP_CONFIG,
   })) as Uint8Array;
 }
 
-/** Throws on wrong passphrase or corrupted data. NEVER write partial output to the vault. */
-export async function decryptBytes(ciphertext: Uint8Array, passphrase: string): Promise<Uint8Array> {
+/** Recover the master key. Throws WrongPassphraseError (re-promptable) or CorruptedVaultError. */
+export async function unwrapMasterKey(blob: Uint8Array, passphrase: string): Promise<VaultKey> {
+  let message;
+  try {
+    message = await openpgp.readMessage({ binaryMessage: blob });
+  } catch (e) {
+    throw new CorruptedVaultError(`Vault key blob is not a readable OpenPGP message: ${(e as Error).message}`);
+  }
+
+  let data: Uint8Array;
+  try {
+    const result = await openpgp.decrypt({ message, passwords: [passphrase], format: "binary" });
+    data = result.data as Uint8Array;
+  } catch (e) {
+    // OpenPGP cannot distinguish a wrong password from a tampered blob; the
+    // recoverable reading is the right default, and the length check below catches
+    // a blob that decrypts but isn't a key.
+    throw new WrongPassphraseError(`Could not unwrap the vault key: ${(e as Error).message}`);
+  }
+
+  if (data.byteLength !== MASTER_KEY_BYTES) {
+    throw new CorruptedVaultError(`Vault key is ${data.byteLength} bytes, expected ${MASTER_KEY_BYTES}`);
+  }
+  return { data };
+}
+
+/**
+ * Encrypt a note with the master key directly. No password packet is attached, so the
+ * result cannot be opened by the passphrase alone — only by the unwrapped key. Output
+ * is non-deterministic (fresh IV per message), which is why the plaintext hash index
+ * exists.
+ */
+export async function encryptBytes(plaintext: Uint8Array, key: VaultKey): Promise<Uint8Array> {
+  return (await openpgp.encrypt({
+    message: await openpgp.createMessage({ binary: plaintext }),
+    sessionKey: sessionKey(key),
+    format: "binary",
+  })) as Uint8Array;
+}
+
+/** Throws on corrupted data or a key mismatch. NEVER write partial output to the vault. */
+export async function decryptBytes(ciphertext: Uint8Array, key: VaultKey): Promise<Uint8Array> {
   let message;
   try {
     message = await openpgp.readMessage({ binaryMessage: ciphertext });
   } catch (e) {
-    // Unparseable as OpenPGP at all — this isn't a passphrase problem.
     throw new CorruptedVaultError(`Not a readable OpenPGP message: ${(e as Error).message}`);
   }
   try {
-    const { data } = await openpgp.decrypt({ message, passwords: [passphrase], format: "binary" });
+    const { data } = await openpgp.decrypt({ message, sessionKeys: sessionKey(key), format: "binary" });
     return data as Uint8Array;
   } catch (e) {
-    // OpenPGP.js cannot tell "wrong password" from "tampered ciphertext": both surface
-    // as a session-key or integrity failure. Treat as wrong passphrase, which is the
-    // recoverable reading — the check blob is what actually disambiguates the two.
-    throw new WrongPassphraseError(`Decryption failed: ${(e as Error).message}`);
+    throw new CorruptedVaultError(`Decryption failed: ${(e as Error).message}`);
   }
 }
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function encryptText(plaintext: string, passphrase: string): Promise<Uint8Array> {
-  return encryptBytes(encoder.encode(plaintext), passphrase);
+export async function encryptText(plaintext: string, key: VaultKey): Promise<Uint8Array> {
+  return encryptBytes(encoder.encode(plaintext), key);
 }
 
-export async function decryptText(ciphertext: Uint8Array, passphrase: string): Promise<string> {
-  return decoder.decode(await decryptBytes(ciphertext, passphrase));
-}
-
-/** The blob written to `.vault-check.gpg` on first push. */
-export function createCheckBlob(passphrase: string): Promise<Uint8Array> {
-  return encryptText(CHECK_PLAINTEXT, passphrase);
+export async function decryptText(ciphertext: Uint8Array, key: VaultKey): Promise<string> {
+  return decoder.decode(await decryptBytes(ciphertext, key));
 }
 
 /**
- * Verify a passphrase against the check blob BEFORE anything touches the vault.
- * Throws WrongPassphraseError (re-promptable) or CorruptedVaultError (not).
+ * Where the wrapped master key lives. Backed by the shadow repo, but kept as an
+ * interface so the session depends on neither git nor Obsidian.
  */
-export async function verifyCheckBlob(blob: Uint8Array, passphrase: string): Promise<void> {
-  const plaintext = await decryptText(blob, passphrase);
-  if (plaintext !== CHECK_PLAINTEXT) throw new CorruptedVaultError();
-}
-
-/**
- * Where the check blob lives. Backed by the shadow repo, but kept as an interface so
- * the session doesn't depend on git and stays unit-testable.
- */
-export interface CheckBlobStore {
-  /** null when the repo has no check blob yet (first-ever sync). */
+export interface VaultKeyStore {
+  /** null when the repo has no key blob yet (first-ever sync). */
   read(): Promise<Uint8Array | null>;
   write(blob: Uint8Array): Promise<void>;
 }
@@ -109,31 +165,33 @@ export class PassphraseCancelledError extends Error {
 }
 
 /**
- * Holds the passphrase in memory ONLY. Never persisted, never logged.
- * ensureUnlocked(): if locked, open a modal; verify by decrypting the check blob
- * (create it on first-ever sync). Wrong passphrase -> re-prompt.
+ * Holds the unwrapped master key in memory ONLY. The passphrase is used to unwrap and
+ * then dropped; neither is ever persisted or logged.
+ *
+ * ensureUnlocked(): if locked, open a modal; unwrap the key blob (create it on
+ * first-ever sync). A failed unwrap IS the wrong-passphrase signal -> re-prompt.
  * Auto-lock (M4): if settings.autoLockMinutes > 0, wipe after idle; next sync re-prompts.
  */
 export class PassphraseSession {
-  private passphrase: string | null = null;
-  private store: CheckBlobStore | null = null;
+  private key: VaultKey | null = null;
+  private store: VaultKeyStore | null = null;
   private prompt: PassphrasePrompt | null = null;
-  private unlocking: Promise<string> | null = null;
+  private unlocking: Promise<VaultKey> | null = null;
 
   constructor(private plugin: ObsyncPlugin) {}
 
   /** Wired once the shadow repo and the UI layer exist. */
-  configure(store: CheckBlobStore, prompt: PassphrasePrompt) {
+  configure(store: VaultKeyStore, prompt: PassphrasePrompt) {
     this.store = store;
     this.prompt = prompt;
   }
 
   isUnlocked(): boolean {
-    return this.passphrase !== null;
+    return this.key !== null;
   }
 
-  async ensureUnlocked(): Promise<string> {
-    if (this.passphrase) return this.passphrase;
+  async ensureUnlocked(): Promise<VaultKey> {
+    if (this.key) return this.key;
     // Concurrent triggers (startup + file watcher) must not stack modals.
     if (this.unlocking) return this.unlocking;
     this.unlocking = this.unlockLoop().finally(() => {
@@ -142,7 +200,7 @@ export class PassphraseSession {
     return this.unlocking;
   }
 
-  private async unlockLoop(): Promise<string> {
+  private async unlockLoop(): Promise<VaultKey> {
     const { store, prompt } = this;
     if (!store || !prompt) throw new Error("PassphraseSession.configure() was never called");
 
@@ -154,17 +212,17 @@ export class PassphraseSession {
       if (entered === null) throw new PassphraseCancelledError();
 
       if (existing === null) {
-        // First-ever sync: this passphrase defines the vault. Nothing to verify against,
-        // so publish the check blob other devices will verify against.
-        await store.write(await createCheckBlob(entered));
-        this.passphrase = entered;
-        return entered;
+        // First-ever sync: mint the master key this vault will use forever (until an
+        // explicit rekey) and publish it wrapped under this passphrase.
+        const key = generateMasterKey();
+        await store.write(await wrapMasterKey(key, entered));
+        this.key = key;
+        return key;
       }
 
       try {
-        await verifyCheckBlob(existing, entered);
-        this.passphrase = entered;
-        return entered;
+        this.key = await unwrapMasterKey(existing, entered);
+        return this.key;
       } catch (e) {
         // Corruption is not recoverable by retyping — surface it instead of looping.
         if (e instanceof CorruptedVaultError) throw e;
@@ -173,12 +231,14 @@ export class PassphraseSession {
     }
   }
 
-  get(): string {
-    if (!this.passphrase) throw new Error("locked");
-    return this.passphrase;
+  get(): VaultKey {
+    if (!this.key) throw new Error("locked");
+    return this.key;
   }
 
   lock() {
-    this.passphrase = null;
+    // Zero the key material before dropping the reference.
+    this.key?.data.fill(0);
+    this.key = null;
   }
 }

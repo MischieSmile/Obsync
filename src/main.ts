@@ -25,7 +25,7 @@ export default class ObsyncPlugin extends Plugin {
     this.repo = new GitRepo(this.app.vault.adapter, () => this.settings);
     this.index = new HashIndex(this.app.vault.adapter, DATA_DIR);
     this.session = new PassphraseSession(this);
-    this.session.configure(this.repo.checkBlobStore(), new ModalPassphrasePrompt(this.app));
+    this.session.configure(this.repo.vaultKeyStore(), new ModalPassphrasePrompt(this.app));
 
     this.engine = new SyncEngine({
       session: this.session,
@@ -180,9 +180,10 @@ class PassphraseModal extends Modal {
     if (this.options.create) {
       contentEl.createEl("p", {
         text:
-          "This passphrase encrypts every note before it leaves this device. It is never " +
-          "stored or sent anywhere, and it cannot be recovered — if you forget it, the " +
-          "synced notes are unreadable. Use a long passphrase of several random words.",
+          "This passphrase protects the key that encrypts every note before it leaves " +
+          "this device. It is never stored or sent anywhere, and it cannot be recovered — " +
+          "if you forget it, the synced notes are unreadable. You will type this same " +
+          "passphrase on every device. Use a long passphrase of several random words.",
       });
     }
     if (this.options.retry) {
