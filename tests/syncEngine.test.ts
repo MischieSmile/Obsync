@@ -66,7 +66,7 @@ class OfflineRepo extends GitRepo {
   pushes = 0;
 
   async fetchRemote() {
-    return { remoteOid: this.remote, remoteMoved: this.remote !== null, emptyRemoteCaught: false };
+    return { remoteOid: this.remote, remoteMoved: this.remote !== null };
   }
   async remoteTrackingOid() {
     return this.remote;

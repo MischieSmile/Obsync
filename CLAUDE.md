@@ -131,6 +131,16 @@ plaintext level using a **base snapshot**:
   **Verified**: an empty GitHub repo advertises ZERO refs — no HEAD, no symref — so the
   fallback is genuinely load-bearing on first run and is not merely defensive. Once the
   repo has any commit, `HEAD -> refs/heads/main` is advertised and resolution takes over.
+- **Fetching an empty GitHub repo does NOT throw.** Verified live: the server
+  advertises no refs, `git.fetch` returns normally, and the tracking ref is simply left
+  unresolved. An earlier heuristic that pattern-matched error messages for "empty" was
+  therefore never reached, and has been deleted. The remaining catch decides
+  structurally — it asks whether the server advertises any refs — so it still covers a
+  host that does throw (Gitea/Forgejo are untested) without guessing from a string.
+- **Map auth failures to advice, don't surface the raw message.** `explainRemoteError`
+  turns 401/403/404 into what the user should actually do. Tokens expire (the README
+  tells people to choose a short expiry), and both 403 and 404 mean "cannot see the
+  repository" far more often than what they literally say.
 - **node-diff3** for three-way merge.
 - **Obsidian API only for file I/O**: implement an `fs`-shaped adapter
   (`src/fsAdapter.ts`) over `app.vault.adapter` (DataAdapter) so isomorphic-git

@@ -5,7 +5,7 @@ import {
   type PassphraseSession,
   type VaultKey,
 } from "./crypto";
-import type { GitRepo } from "./git";
+import { explainRemoteError, type GitRepo } from "./git";
 import type { HashIndex } from "./hashIndex";
 import { conflictFileName, mergeNote } from "./merge";
 import { describeError } from "./redact";
@@ -363,9 +363,15 @@ export class SyncEngine {
     await this.deps.repo.squashAllHistory();
   }
 
-  /** Notices must never carry the auth token, which git errors quote back in URLs. */
+  /**
+   * Notices must never carry the auth token, which git errors quote back in URLs.
+   * An expired or de-scoped token is the most common real-world failure, so lead with
+   * advice when the status code tells us that is what happened.
+   */
   private describe(e: unknown): string {
-    return describeError(e, [this.settings.authToken]);
+    const advice = explainRemoteError(e);
+    const raw = describeError(e, [this.settings.authToken]);
+    return advice ? `${advice} (${raw})` : raw;
   }
 
   private isSyncable(path: string): boolean {

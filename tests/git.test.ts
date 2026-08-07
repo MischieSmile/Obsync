@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { FALLBACK_BRANCH, GitRepo, SHADOW_DIR } from "../src/git";
+import { FALLBACK_BRANCH, GitRepo, SHADOW_DIR, explainRemoteError } from "../src/git";
 import { DEFAULT_SETTINGS, type ObsyncSettings } from "../src/settings";
 import { asDataAdapter, FakeAdapter } from "./fakeAdapter";
 
@@ -234,5 +234,36 @@ describe("not yet implemented", () => {
   it("refuses compact history rather than silently doing nothing", async () => {
     // A no-op here would look like success and quietly leave history unsquashed.
     await expect(newRepo().squashAllHistory()).rejects.toThrow(/M4/);
+  });
+});
+
+describe("explainRemoteError", () => {
+  const httpError = (statusCode: number) =>
+    Object.assign(new Error(`HTTP Error: ${statusCode}`), { name: "HttpError", data: { statusCode } });
+
+  it("advises re-pasting the token on 401", () => {
+    expect(explainRemoteError(httpError(401))).toMatch(/token may have expired/i);
+  });
+
+  it("does not send users chasing write permissions on 403", () => {
+    // GitHub returns 403 "Write access to repository not granted." even for reads
+    // when the token cannot see the repo, which is the misleading part.
+    const message = explainRemoteError(httpError(403))!;
+    expect(message).toMatch(/expired/i);
+    expect(message).toMatch(/access list/i);
+  });
+
+  it("explains that 404 means invisible, not necessarily absent", () => {
+    expect(explainRemoteError(httpError(404))).toMatch(/cannot see it|not found/i);
+  });
+
+  it("reads a status off a fetch-style response too", () => {
+    expect(explainRemoteError({ response: { status: 401 } })).toMatch(/token/i);
+  });
+
+  it("returns null for errors that aren't about auth", () => {
+    expect(explainRemoteError(new Error("not a simple fast-forward"))).toBeNull();
+    expect(explainRemoteError(httpError(500))).toBeNull();
+    expect(explainRemoteError(undefined)).toBeNull();
   });
 });

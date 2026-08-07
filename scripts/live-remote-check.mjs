@@ -230,18 +230,11 @@ async function run() {
   const deviceA = makeRepo(mod, join(scratch, "deviceA"), settings);
   try {
     await deviceA.ensureCloned();
-    const { remoteOid, emptyRemoteCaught } = await deviceA.fetchRemote();
+    const { remoteOid } = await deviceA.fetchRemote();
     if (remoteOid === null) {
       ok("fetch handled a remote with no commits", "remoteOid = null");
-      line();
-      if (emptyRemoteCaught) {
-        line("  VERDICT: isEmptyRemote() FIRED — git.fetch threw and the heuristic caught it.");
-        line("  => keep it, the regex is load-bearing on the first-run path.");
-      } else {
-        line("  VERDICT: isEmptyRemote() did NOT fire — git.fetch succeeded against a");
-        line("  ref-less server and remoteTrackingOid() returned null on its own.");
-        line("  => the try/catch is dead code for the empty-repo case; delete it.");
-      }
+      info("Against GitHub this succeeds rather than throwing. Re-check on any other");
+      info("host: a server that DOES throw here exercises the remoteHasNoRefs() path.");
     } else {
       ok("fetch found existing commits", `remoteOid = ${remoteOid.slice(0, 8)}`);
       info("NOTE: repo is not empty, so the empty-repo path was NOT exercised and the");

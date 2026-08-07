@@ -16,14 +16,6 @@ export interface TreeChange {
   type: ChangeType;
 }
 
-/** Thrown when the remote has no commits yet — an ordinary first-run state. */
-export class EmptyRemoteError extends Error {
-  constructor() {
-    super("Remote has no commits yet");
-    this.name = "EmptyRemoteError";
-  }
-}
-
 /**
  * Thin wrapper over isomorphic-git bound to the shadow dir + fs adapter.
  * All remotes HTTPS; auth via onAuth: () => ({ username: settings.authToken }).
@@ -145,32 +137,43 @@ export class GitRepo {
   /**
    * Fetch origin/<branch>. Resolves null when the remote exists but has no commits.
    *
-   * `emptyRemoteCaught` reports whether the isEmptyRemote() catch below actually
-   * fired, as opposed to fetch simply succeeding against a server that advertises no
-   * refs. Both yield remoteOid: null, so without this the two are indistinguishable
-   * and it is impossible to tell whether that heuristic is load-bearing or dead code
-   * on the first-run path. scripts/live-remote-check.mjs reports it.
+   * Against GitHub, fetching an empty repo does NOT throw — the server advertises no
+   * refs and fetch simply returns, leaving the tracking ref unresolved. That was
+   * verified live, which retired an earlier heuristic that pattern-matched error
+   * messages for "empty". The catch below survives only for servers that DO throw
+   * (Gitea and Forgejo are untested here), and it decides structurally by asking the
+   * server whether it advertises any refs at all, rather than guessing from a string.
    */
-  async fetchRemote(): Promise<{
-    remoteOid: string | null;
-    remoteMoved: boolean;
-    emptyRemoteCaught: boolean;
-  }> {
+  async fetchRemote(): Promise<{ remoteOid: string | null; remoteMoved: boolean }> {
     const branch = await this.branchName();
     const before = await this.remoteTrackingOid();
     try {
       await git.fetch({ ...this.network, ref: branch, singleBranch: true, tags: false });
     } catch (e) {
-      // An empty remote has no refs to advertise. Not an error on first run.
-      if (isEmptyRemote(e)) return { remoteOid: null, remoteMoved: false, emptyRemoteCaught: true };
+      if (await this.remoteHasNoRefs()) return { remoteOid: null, remoteMoved: false };
       throw e;
     }
     const after = await this.remoteTrackingOid();
-    return {
-      remoteOid: after,
-      remoteMoved: after !== null && after !== before,
-      emptyRemoteCaught: false,
-    };
+    return { remoteOid: after, remoteMoved: after !== null && after !== before };
+  }
+
+  /** True when the server advertises no refs at all, i.e. the repo has no commits. */
+  private async remoteHasNoRefs(): Promise<boolean> {
+    const settings = this.getSettings();
+    if (!settings.repoUrl) return false;
+    try {
+      const refs = await git.listServerRefs({
+        http,
+        url: settings.repoUrl,
+        onAuth: this.onAuth,
+        ...(settings.corsProxy ? { corsProxy: settings.corsProxy } : {}),
+        protocolVersion: 2,
+      });
+      return refs.length === 0;
+    } catch {
+      // Could not ask, so cannot claim the remote is empty. Let the original error stand.
+      return false;
+    }
   }
 
   /** oid of refs/remotes/origin/BRANCH, or null before the first successful fetch. */
@@ -389,14 +392,43 @@ export class GitRepo {
   }
 }
 
-/** An empty remote advertises no refs; isomorphic-git surfaces that several ways. */
-function isEmptyRemote(e: unknown): boolean {
-  const name = (e as { code?: string; name?: string })?.name ?? "";
-  const code = (e as { code?: string })?.code ?? "";
-  const message = (e as Error)?.message ?? "";
-  return (
-    name === "EmptyServerResponseError" ||
-    code === "EmptyServerResponseError" ||
-    /remote .* not found|couldn't find remote ref|no refs|empty/i.test(message)
-  );
+/** HTTP status from an isomorphic-git error, if it carries one. */
+function statusOf(e: unknown): number | null {
+  const data = (e as { data?: { statusCode?: unknown } })?.data;
+  if (data && typeof data.statusCode === "number") return data.statusCode;
+  const response = (e as { response?: { status?: unknown } })?.response;
+  if (response && typeof response.status === "number") return response.status;
+  return null;
+}
+
+/**
+ * Turn an auth/visibility failure into advice the user can act on, or null when the
+ * error is something else. Tokens expire — the README tells people to pick a short
+ * expiry — and the raw messages point at the wrong problem when they do.
+ */
+export function explainRemoteError(e: unknown): string | null {
+  switch (statusOf(e)) {
+    case 401:
+      return (
+        "Authentication failed. Your access token may have expired — generate a new " +
+        "one and paste it into Obsync settings."
+      );
+    case 403:
+      // Verified against GitHub: it returns 403 "Write access to repository not
+      // granted." even for READ operations when the token cannot see the repo at all,
+      // so the message must not send users chasing write permissions.
+      return (
+        "Access denied. Your access token may have expired, or it may no longer have " +
+        "access to this repository. Check that the repository is still in the token's " +
+        "access list and that Contents is set to Read and write."
+      );
+    case 404:
+      return (
+        "Repository not found, or your access token cannot see it. Check the " +
+        "repository URL, and that the repository is listed in the token's repository " +
+        "access — a private repository the token cannot see reports 'not found'."
+      );
+    default:
+      return null;
+  }
 }

@@ -1,7 +1,7 @@
 import { App, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
 import zxcvbn from "zxcvbn";
 import { PassphraseSession, type PassphrasePrompt } from "./crypto";
-import { GitRepo } from "./git";
+import { GitRepo, explainRemoteError } from "./git";
 import { HashIndex } from "./hashIndex";
 import { describeError } from "./redact";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
@@ -66,7 +66,8 @@ export default class ObsyncPlugin extends Plugin {
       try {
         await this.engine.startupSync(); // fetch -> verify passphrase -> merge -> push leftovers
       } catch (e) {
-        new Notice("Obsync: working offline — will sync when possible.");
+        const advice = explainRemoteError(e);
+        new Notice(advice ? `Obsync: ${advice}` : "Obsync: working offline — will sync when possible.");
         // Redacted: git errors quote the request URL, which carries the auth token.
         console.error("Obsync startup sync failed:", describeError(e, [this.settings.authToken]));
       }
