@@ -220,10 +220,11 @@ history (squash all history to one commit + force-push, manual only, confirm dia
 `Obsync: Sync now` • `Obsync: Lock (forget passphrase)` • `Obsync: Compact history` •
 `Obsync: Copy debug log`
 
-## v2 (TODO — DO NOT BUILD YET): "Connect with GitHub"
+## Connect with GitHub (RELEASE GATE G2 — was a parked v2 TODO)
 
-A one-click onboarding path to replace hand-made tokens. **Specification only. The
-PAT flow stays primary and always-available.**
+A one-click onboarding path to replace hand-made tokens. Promoted from parked
+specification to a **release-blocking requirement**. The PAT flow stays primary and
+always-available — this is layered on top, never a replacement.
 
 **Flow**
 1. **OAuth Device Flow.** The plugin shows a short user code and opens
@@ -257,15 +258,73 @@ any other self-hosted remote** — none of which have GitHub's device flow or ou
 ID. It also lets a user grant exactly one repository. "Connect with GitHub" is an
 onboarding convenience layered on top, never a replacement.
 
-## Milestones — build in this order
+## Release policy
 
-1. **M1 Desktop happy path**: passphrase modal + wrapped master key, encrypt/decrypt,
-   hash index, shadow repo, clone/pull/commit/push, pull-on-start, debounce,
-   Sync-now command. Two desktop vaults syncing through a test repo.
-2. **M2 Merge**: base snapshots, diff3, conflict files, deletion handling, trash.
-3. **M3 Mobile**: fs adapter edge cases, resume-triggered sync, CORS proxy setting.
-4. **M4 Polish**: auto-lock, Change passphrase (re-wrap), Rekey vault, compact
-   history, README.
+**There is no published release yet, and none ships until every gate below is met.**
+The repository is public with full source and history; that is deliberate and separate
+from releasing.
+
+The existing `0.1.0` tag is a **historical marker only** — the first desktop build that
+passed a real two-vault acceptance run. It is NOT a release target: no GitHub Release
+is attached to it, and it must not be treated as installable. When the gates are met,
+the first actual release gets its own version and tag.
+
+Tag naming, when that happens: the tag must equal `manifest.json`'s `version` exactly,
+with **no `v` prefix** — Obsidian's installer and BRAT both require this.
+
+## Milestones
+
+**Done**
+
+1. **M1 Desktop happy path** — passphrase modal + wrapped master key, encrypt/decrypt,
+   hash index, shadow repo, fetch/commit/push, sync-on-start, debounce, Sync-now.
+   Verified by a two-vault acceptance run on real vaults.
+2. **M2 Merge** — base snapshots, diff3, conflict files, deletion handling, trash.
+   Implemented and covered by tests. Both conflict paths were exercised in the gate;
+   the conflict-file **device label** fix landed afterwards and is still unconfirmed
+   against a live conflict (see G3).
+
+**Release gates — all three must be complete before the first release**
+
+3. **G1 Mobile (M3)** — Android AND iOS, full feature parity with desktop, tested on
+   real devices. In priority order:
+   - **Verify the requestUrl HTTP client on device.** This is already BUILT
+     (`src/http.ts`, wired in `main.ts`) — it had to be, because browser `fetch` is
+     CORS-blocked inside Obsidian on desktop too. So the mobile question is no longer
+     "investigate whether requestUrl works", it is "confirm the shipping client works
+     under Capacitor". If it does, mobile needs no proxy at all.
+   - Only if that fails on device: implement the `corsProxy` path, and warn plainly in
+     the UI that **ciphertext transits the proxy** — the proxy sees encrypted blobs and
+     repository metadata, never plaintext, but it is a third party in the path.
+   - Resume-triggered sync: `visibilitychange` / app-lifecycle events, not quit
+     semantics. Mobile apps are suspended, not closed, so `onunload` rarely fires.
+   - Lazy-load zxcvbn's dictionaries. They dominate the ~1.9 MB bundle and are needed
+     only when setting a passphrase.
+   - Revisit the full-vault scan per cycle. It is what catches edits made while the
+     plugin was not running, but it reads every file every cycle — acceptable on
+     desktop, likely not on a phone.
+   - fs adapter edge cases under Capacitor.
+   - **Android first** (`chrome://inspect` gives us the debug log remotely), iOS after.
+4. **G2 Connect with GitHub** — promoted from parked v2 spec to release-blocking. See
+   the section above for the full specification. Build the scope-disclosure consent UI
+   as specified: the honest sentence about repo-wide access, and a link to the PAT
+   alternative. **Evaluate the GitHub App variant BEFORE the classic OAuth app**, per
+   the scoping note there.
+5. **G3 UI and test completeness** —
+   - Ribbon and status-bar affordances polished.
+   - Every setting verified to actually work. **Not exercised by the gate:** idle
+     debounce, safety interval, excluded folders, trash-on-remote-delete.
+   - **`autoLockMinutes` is in the settings UI with NO implementation** — a control
+     that silently does nothing. Implement it or remove it; shipping it as-is is a lie
+     to the user.
+   - **`Obsync: Compact history` is a visible command that always throws.** Implement
+     `squashAllHistory` or hide the command.
+   - Conflict-file device label confirmed against a live two-device conflict.
+
+**After the first release**
+
+6. **Polish** — auto-lock (unless pulled into G3), Change passphrase (re-wrap, O(1)),
+   Rekey vault, compact history (unless pulled into G3).
 
 ## Testing notes
 

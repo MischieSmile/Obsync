@@ -6,9 +6,11 @@ note encrypted on your device before it is uploaded.
 No subscription, no third-party sync service. You bring a private Git repo; Obsync
 handles the rest. The remote only ever stores ciphertext.
 
-> **Status: work in progress.** The core sync loop works on desktop and is covered by
-> an automated test suite, but this has not yet been through wide real-world use. Keep
-> an independent backup of your vault.
+> **Status: pre-release, desktop only.** The core sync loop works on desktop and is
+> covered by an automated test suite, but there is **no published release yet** — the
+> first one ships when mobile support, one-click GitHub setup, and full UI testing are
+> done. Install from source if you want to try it, and keep an independent backup of
+> your vault.
 
 ## What it does
 
@@ -174,9 +176,10 @@ access token.
 
 ## Not yet built
 
-Auto-lock, changing your passphrase, re-keying the vault, compacting history, and
-mobile support are specified but not finished. Filename encryption is under
-consideration. See [CLAUDE.md](CLAUDE.md).
+Mobile (Android and iOS), one-click "Connect with GitHub" setup, auto-lock, changing
+your passphrase, re-keying the vault, and compacting history are specified but not
+finished — the first three are release blockers. Filename encryption is under
+consideration. See [CLAUDE.md](CLAUDE.md) for the full milestone list.
 
 ## Development
 
