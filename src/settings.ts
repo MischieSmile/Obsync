@@ -40,7 +40,13 @@ export class ObsyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     const settings = this.plugin.settings;
-    const save = () => this.plugin.saveSettings();
+    // Re-arm the timers on every change: the debounce and safety interval must take
+    // effect immediately, and interval 0 must be able to turn the timer OFF without a
+    // restart. Before this, both were read once at plugin load. See restartScheduler.
+    const save = async () => {
+      await this.plugin.saveSettings();
+      this.plugin.engine?.restartScheduler();
+    };
 
     new Setting(containerEl).setName("Remote").setHeading();
 
@@ -152,7 +158,13 @@ export class ObsyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Auto-lock after (minutes)")
-      .setDesc("Forget the passphrase after this much idle time. 0 keeps it until Obsidian closes.")
+      .setDesc(
+        "Forget the vault key after this much idle time, so the passphrase is needed " +
+        "again. Idle means no edits and no manual sync — background syncing does not " +
+        "count, and while locked it is silently skipped until you unlock. Unlocking " +
+        "re-runs the key derivation, which takes about a second on a phone. " +
+        "0 = never lock."
+      )
       .addText((t) =>
         t.setValue(String(settings.autoLockMinutes))
           .onChange(async (v) => {
@@ -193,11 +205,45 @@ export class ObsyncSettingTab extends PluginSettingTab {
           new Notice("Obsync: passphrase forgotten.");
         }));
 
-    // M4, deliberately absent rather than present-and-broken:
-    //  - Change passphrase: re-wrap the master key, O(1). Its UI must say plainly that
-    //    it does NOT protect data if the old passphrase AND the repo were both
-    //    compromised — that attacker already holds the master key.
-    //  - Rekey vault: new master key + re-encrypt everything. The compromise response.
-    //  - Compact history: squash + force-push.
+    new Setting(containerEl).setName("Passphrase and recovery").setHeading();
+
+    new Setting(containerEl)
+      .setName("Change passphrase")
+      .setDesc(
+        "Re-lock the vault key under a new passphrase. Instant — no note is re-encrypted. " +
+        "Requires the vault to be unlocked. Other devices will ask for the new passphrase. " +
+        "NOTE: this does NOT protect your data if the old passphrase and a copy of the " +
+        "repository were both compromised — whoever had both already holds the vault key, " +
+        "and it still decrypts everything, including notes pushed afterwards."
+      )
+      .addButton((b) => b.setButtonText("Change").onClick(() => this.plugin.changePassphrase()));
+
+    new Setting(containerEl)
+      .setName("Recovery key")
+      .setDesc(
+        "Show the vault key in a form you can write down. It unlocks the vault without the " +
+        "passphrase, so store it like a password. Shown once per request and never saved by " +
+        "Obsync. Requires the vault to be unlocked."
+      )
+      .addButton((b) => b.setButtonText("Show").onClick(() => this.plugin.showRecoveryKey()));
+
+    new Setting(containerEl)
+      .setName("Reset encryption")
+      .setDesc(
+        "Last resort when the passphrase AND the recovery key are lost. Re-encrypts this " +
+        "device's notes under a brand-new key and replaces the remote history. This device " +
+        "becomes the source of truth: other devices re-upload changes they had not synced " +
+        "yet, but anything else on them is replaced by this device's version. Anything that " +
+        "exists only on the remote, with no device holding a readable copy, is lost permanently."
+      )
+      .addButton((b) => b.setButtonText("Reset").setWarning().onClick(() => this.plugin.resetEncryption()));
+
+    new Setting(containerEl)
+      .setName("Compact history")
+      .setDesc(
+        "Replace the remote history with a single commit holding the current encrypted " +
+        "contents. Other devices re-download the vault on their next sync."
+      )
+      .addButton((b) => b.setButtonText("Compact").setWarning().onClick(() => this.plugin.compactHistory()));
   }
 }

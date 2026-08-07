@@ -14,10 +14,27 @@ export class FakeAdapter {
   private clock = 1_700_000_000_000;
   private unreadable = new Set<string>();
   private undeletable = new Set<string>();
+  private frozenMtime = new Set<string>();
 
   /** Simulate a snapshot that exists but can't be read (permissions, sync conflict). */
   breakRead(path: string): void {
     this.unreadable.add(path);
+  }
+
+  /**
+   * Make overwrites of this path keep the previous mtime — a same-second rewrite.
+   *
+   * The clock below advances a full second per write, so by default no two writes can
+   * ever share an mtime. That is a fiction, and a load-bearing one: isomorphic-git's
+   * compareStats compares WHOLE SECONDS only (nanoseconds are normalised and then
+   * never looked at) and implements no racy-clean re-check, so it treats a file as
+   * unchanged whenever size and mtime-in-seconds match the index. The sync cycle
+   * really does write the same shadow path twice within a few milliseconds — check the
+   * remote blob out, then re-encrypt the local version over it — and encryption is
+   * size-stable. Without this, the fake guarantees a collision the real world does not.
+   */
+  freezeMtime(path: string): void {
+    this.frozenMtime.add(path);
   }
 
   /** Simulate a file that refuses to delete. */
@@ -90,7 +107,12 @@ export class FakeAdapter {
     this.requireParent(path);
     const existing = this.files.get(path);
     this.clock += 1000;
-    this.files.set(path, { data, ctime: existing?.ctime ?? this.clock, mtime: this.clock });
+    const keepMtime = existing !== undefined && this.frozenMtime.has(path);
+    this.files.set(path, {
+      data,
+      ctime: existing?.ctime ?? this.clock,
+      mtime: keepMtime ? existing.mtime : this.clock,
+    });
   }
 
   async remove(path: string): Promise<void> {

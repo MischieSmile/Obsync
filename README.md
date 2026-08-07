@@ -3,132 +3,261 @@
 Sync your Obsidian vault between devices through a private Git repository, with every
 note encrypted on your device before it is uploaded.
 
-No subscription, no third-party sync service. You bring a private Git repo; Obsync
-handles the rest. The remote only ever stores ciphertext.
+No subscription, no third-party sync service, no account. You bring a private Git repo;
+Obsync handles the rest.
 
-> **Status: pre-release, desktop only.** The core sync loop works on desktop and is
-> covered by an automated test suite, but there is **no published release yet** — the
-> first one ships when mobile support, one-click GitHub setup, and full UI testing are
-> done. Install from source if you want to try it, and keep an independent backup of
-> your vault.
+> **Status: pre-release.** Desktop and Android are verified on real hardware. **iOS is
+> not tested at all** — see [Platform status](#platform-status). There is no published
+> release yet. Keep an independent backup of your vault.
+
+## What the remote can and cannot see
+
+This is the first thing to understand, because one part of it surprises people.
+
+**It cannot read your notes.** Every note is encrypted on your device before it is
+uploaded. The server stores ciphertext and nothing else can be recovered from it.
+
+**It CAN see your filenames and folder structure.** `Journal/Therapy/2026-08-07.md` is
+stored as exactly that path with a `.gpg` suffix. The *contents* are encrypted; the
+*name* is not. Anyone who can read the repository — GitHub staff, anyone you
+accidentally make it public to, anyone who steals the token — can see your file and
+folder names, their approximate sizes, and when each one changed.
+
+This is a deliberate v1 design decision, not an oversight. Encrypting filenames is
+under consideration for a later version.
+
+**If a note's title is sensitive, rename it or keep it out of sync.** Give the file an
+innocuous name, or put it in an [excluded folder](#settings).
 
 ## What it does
 
+- **Syncs your whole vault, attachments included.** Everything except `.obsidian/` and
+  any folders you exclude: notes, images, PDFs, audio, whatever else is in there. See
+  [Attachments](#attachments).
 - **Encrypts every note before it leaves the device.** Encryption and decryption happen
-  locally; the passphrase never leaves your machine.
+  locally; the passphrase never leaves your machine and is never written to disk.
 - **Merges properly.** Two devices editing different parts of the same note merge
   cleanly. Genuinely overlapping edits keep both versions side by side — never a
   half-merged note, never conflict markers, never a silently dropped edit.
-- **Syncs quietly.** Edits are pushed after a short idle pause, with a periodic safety
-  net, plus a sync on startup and a best-effort push when you quit.
+- **Syncs quietly.** Edits push after a short idle pause, with a periodic safety net,
+  a sync on startup, and a best-effort push when the app goes to the background.
 - **Recovers from interruptions.** Nothing is recorded as synced until it is safely
   pushed, so a crash or a dropped connection re-does the work rather than losing it.
 - **Deletes carefully.** A note deleted on another device goes to your vault's `.trash`
   by default rather than disappearing.
 
-## The security model, in plain language
-
-**One passphrase, chosen by you, protects everything.** It never leaves your device and
-is never written to disk. There is no account and no password reset — if you forget it,
-nobody can recover your notes, including the authors of this plugin.
-
-**How the encryption is arranged.** Obsync generates a random encryption key for your
-vault, and locks *that key* with your passphrase. Every note is encrypted with the
-vault key. This is why syncing is fast: the expensive passphrase step happens once when
-you unlock, not once per note.
-
-**What someone who steals your access token can do.** The token grants access to the
-repository — they could read the encrypted files, or delete them. **They cannot read
-your notes.** Notes are encrypted with the vault key, which the token has nothing to do
-with. Keep a backup, scope the token to a single repository, and you have limited the
-damage to something recoverable.
-
-**What someone with your repository can still see.** Two things are *not* hidden:
-
-- **Filenames and folder structure.** `Journal/2026-08-07.md` is visible as a path,
-  along with its approximate size and when it changed. The *contents* are not.
-- **Your activity pattern.** Commit timestamps show when you were writing.
-
-If a note's *title* is sensitive, give the file an innocuous name, or keep it in an
-excluded folder that is never synced. Encrypting filenames is under consideration for a
-future version.
-
-**Where your token is stored.** In the vault's plugin data
-(`.obsidian/plugins/obsync/data.json`), in plain text. Any other plugin you install can
-read it. This is a limitation of how Obsidian stores plugin settings, and it is the
-reason the setup below asks you to scope the token to one repository.
-
 ## Setup
 
 You need three things: an empty private repository, an access token, and a passphrase.
-Budget about five minutes.
+Budget about ten minutes for the first device.
 
 ### 1. Create an empty private repository
 
 On GitHub, create a new repository:
 
 - **Visibility:** Private.
-- **Do NOT** tick "Add a README file", and leave "Add .gitignore" and "Choose a
-  license" set to None.
+- **Do NOT** tick "Add a README file". Leave "Add .gitignore" and "Choose a license" on
+  None.
 
-The repository must be completely empty. Any starter file creates a commit, and Obsync
-expects to make the first one.
+The repository must be **completely empty**. Any starter file creates a commit, and
+Obsync expects to make the first one.
+
+> Obsync does not create the repository for you. A one-click "Connect with GitHub" flow
+> was specified and then deliberately dropped — see [Design decisions you may
+> notice](#design-decisions-you-may-notice).
 
 ### 2. Create a fine-grained access token
 
-Go to **Settings → Developer settings → Personal access tokens → Fine-grained tokens**
-and generate a new token:
+Go to **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained
+tokens → Generate new token**, and set exactly this:
 
-- **Repository access:** *Only select repositories* → pick the vault repository you
-  just made. Do not grant access to all repositories.
-- **Permissions → Repository permissions → Contents:** *Read and write*.
-  (Metadata: Read is added automatically. Nothing else is needed.)
-- **Expiration:** the shortest period you can live with. When it expires, syncing stops
-  with a clear message and you paste in a new token — nothing is lost.
+| Field | Value |
+| --- | --- |
+| **Repository access** | *Only select repositories* → the vault repo you just created |
+| **Permissions → Repository → Contents** | **Read and write** |
+| **Expiration** | The shortest period you can live with |
 
-Copy the token now; GitHub will not show it again.
+Metadata: Read is added automatically. **Nothing else is needed** — do not grant any
+other permission, and do not choose "All repositories".
 
-### 3. Configure Obsync
+Copy the token now. GitHub will not show it again.
 
-In Obsidian, go to **Settings → Obsync** and fill in:
+**What expiry looks like when it happens.** Syncing stops and Obsync tells you:
+
+> Authentication failed. Your access token may have expired — generate a new one and
+> paste it into Obsync settings.
+
+Do exactly that. Nothing is lost, nothing needs re-encrypting, and no other device is
+affected. This is why a short expiry is safe to choose.
+
+### 3. Getting the token onto a phone
+
+A fine-grained token is around 90 characters and typing it on a phone keyboard is
+genuinely unpleasant. **Obsync has no QR pairing, no device pairing, and no
+"Connect with GitHub" flow** to spare you that, and none is planned for v1.
+
+The least painful route is a password manager that syncs across your devices: save the
+token on the machine where you created it, then paste it on the phone. Any channel you
+already trust for secrets works. Avoid anything you would not put a password through.
+
+### 4. Configure Obsync
+
+In Obsidian: **Settings → Community plugins → Obsync**.
 
 - **Repository URL** — the HTTPS clone URL, e.g.
   `https://github.com/you/my-vault.git`. SSH URLs are not supported.
 - **Access token** — paste the token from step 2.
 - **Device name** — something you will recognise, like `laptop` or `phone`. It appears
-  in commit messages and in conflict file names.
+  in commit messages and in conflict file names, so make it distinct per device.
 
-Then click the Obsync icon in the left ribbon, or run **Obsync: Sync now** from the
-command palette. You will be asked to set a passphrase.
+Then click the Obsync ribbon icon, or run **Obsync: Sync now** from the command
+palette. You will be asked to set a passphrase.
 
-### 4. Choose a passphrase
+### 5. Choose a passphrase
 
-The passphrase protects the key that encrypts your notes. Use several random words —
-Obsync requires a reasonable strength score and asks you to type it twice.
+**The passphrase is the security model.** There is no account and no password reset:
+nobody can look your passphrase up or send it to you. Obsync requires a reasonable
+strength score (zxcvbn score 3 of 4) and asks you to type it twice.
 
-**There is no recovery.** If you forget it, the synced notes cannot be decrypted by
-anyone, including you.
+Use several unrelated words — the diceware style, e.g. `copper lantern drift marsh
+ember`. That is far stronger than a short password with punctuation substitutions, and
+far easier to type on a phone.
 
-### 5. Add your other devices
+**Save a recovery key straight afterwards.** Once the vault is unlocked, go to
+**Settings → Obsync → Recovery key → Show** and store the result in your password
+manager. It unlocks the vault without the passphrase, so it is exactly as sensitive as
+the passphrase — and it is the difference between a forgotten passphrase being a
+two-minute annoyance and a serious problem. See [If you lose your
+passphrase](#if-you-lose-your-passphrase).
 
-Install Obsync on the second device, enter **the same repository URL, token and
-passphrase**, and sync. It will pull the vault down and decrypt it.
+### 6. Add your other devices
+
+Install Obsync on the second device and enter **the same repository URL, token and
+passphrase**. Then sync.
+
+You do not have to do anything special to transfer the key. Obsync fetches before it
+asks for a passphrase, so the encrypted key file is already present when you type it;
+entering the same passphrase unlocks the existing vault rather than creating a second
+one. The vault then downloads and decrypts.
 
 ## Daily use
 
-- The **ribbon icon** syncs immediately.
-- The **status bar** shows when the last sync happened, and is clickable to sync. Check
-  it before you close Obsidian if you want to be sure everything is pushed.
+- The **ribbon icon** syncs immediately. Right-click it for Sync now, Lock, and Copy
+  debug log.
+- The **status bar** shows the current state: `idle`, `syncing…`, `changes pending`,
+  `locked`, or `sync failed`. Click it to sync.
 - Otherwise Obsync syncs by itself: shortly after you stop typing, periodically as a
-  safety net, on startup, and on quit.
+  safety net, on startup, and when the app goes to the background.
 
-### When two devices edit the same note
+### Conflict files
 
-If the edits touch different parts of the note, they are merged and you will not notice.
+If two devices edit different parts of a note, the edits merge and you will not notice.
 
 If they genuinely overlap, Obsync keeps **your** version where it is and saves the
-incoming one alongside it as `Note (conflict from phone 2026-08-07).md`, then tells you.
-Nothing is overwritten and nothing is discarded — open both and reconcile them yourself.
+incoming one next to it:
+
+```
+Note.md                                    ← your version, untouched
+Note (conflict from phone 2026-08-07).md   ← the other device's version
+```
+
+The name tells you **which device the other version came from** and when. Nothing is
+overwritten and nothing is discarded. Open both, reconcile them by hand, and delete the
+conflict file when you are done — it is an ordinary note and will sync like one.
+
+### Attachments
+
+Everything in the vault syncs, not just markdown — images, PDFs, audio, and anything
+else — encrypted the same way. The only exclusions are `.obsidian/` and the folders you
+list in settings.
+
+**Binary files are never merged.** If the same image changes on two devices, Obsync does
+not attempt to combine them: you get your version plus the other one alongside, exactly
+as with a note conflict, and **both are byte-for-byte intact**. Merging is only ever
+attempted on text.
+
+**Size.** There is no size limit and no special handling. A 20 MB file adds well under a
+second of encryption; cost scales linearly with size. Two things to be aware of before
+you commit a large media library:
+
+- Obsync keeps a local copy of every synced file to support merging, so **a vault of
+  attachments uses roughly twice the disk space** on each device. This is local only —
+  nothing extra is uploaded.
+- Every device downloads everything. There is no selective sync; use an excluded folder
+  if you want a large folder kept off other devices.
+
+### Notes deleted on another device
+
+By default these are moved to your vault's `.trash` rather than deleted outright, so a
+mistake on one device is recoverable on another. Turn off **Trash notes deleted on
+other devices** if you would rather they be removed properly.
+
+### Excluded folders
+
+An excluded folder is **untracked, never deleted**. Obsync stops looking at it in both
+directions: local changes are not uploaded, and remote changes are not applied to it.
+
+Excluding a folder that was already synced does **not** delete it from the remote or
+from your other devices. Its files simply stop being tracked, and the sync state is
+kept, so un-excluding it later resumes from where it left off.
+
+### Auto-lock
+
+Set **Auto-lock after (minutes)** to forget the vault key after a period with no
+activity — no edits and no manual sync. Background syncing does not count as activity,
+and while locked it is skipped silently rather than nagging you for a passphrase.
+
+The cost is that unlocking re-runs the key derivation. On a phone that is **about one
+second**, and up to two on the first unlock after launching the app. The default is 0,
+meaning never lock.
+
+### If you lose your passphrase
+
+There are three paths, and which one you get depends entirely on whether you saved a
+recovery key. This is why the setup step nags you about it.
+
+**1. You have your recovery key → nothing is lost, takes a minute.**
+Type the recovery key into the passphrase box instead of the passphrase; the field
+accepts either. Obsync then offers to set a new passphrase — accept, and you are back to
+normal. No note is re-encrypted and no other device notices anything except that it will
+ask for the new passphrase next time.
+
+**2. You still know the passphrase and just want to change it → Settings → Obsync →
+Change passphrase.** Instant, and no note is touched.
+
+**3. You have neither → Settings → Obsync → Reset encryption.** The last resort. It
+re-encrypts *this device's* notes under a brand-new key and replaces the remote history.
+Be clear about what survives:
+
+| | Survives a reset? |
+| --- | --- |
+| Notes on the device you reset from | Yes |
+| Notes on your other devices, including unsynced edits | Yes — they re-upload on next sync |
+| Notes that exist **only** on the remote, encrypted, with no device holding a readable copy | **No. Permanently unreadable.** |
+
+That last row is not a bug to be fixed: without the old passphrase or recovery key,
+nothing anywhere can decrypt that content. Reset also invalidates the old passphrase and
+the old recovery key immediately.
+
+Your other devices will prompt for the new passphrase on their next sync, then re-upload
+anything of their own that had not synced yet.
+
+### Compact history
+
+**Obsync: Compact history** replaces the entire history in the remote repository with a
+single commit holding the current encrypted contents. Use it if the repository has
+grown large, or to retire old ciphertext.
+
+It asks for confirmation first, and it is worth reading, because two things follow:
+
+- Every other device detects the rewrite on its next sync and re-downloads the vault.
+  Nothing is lost — unsynced edits on those devices are pushed back on top — but that
+  sync will be slow.
+- **A deletion can come back.** If you deleted a note on another device and that device
+  has not synced yet, the history that recorded the deletion is exactly what compacting
+  destroys. The note reappears. Delete it again afterwards.
+
+Sync your other devices first if any of them have unpushed changes.
 
 ## Settings
 
@@ -141,22 +270,103 @@ Nothing is overwritten and nothing is discarded — open both and reconcile them
 | Default branch | Only used for a repo with no commits yet |
 | Idle delay | Seconds of inactivity before syncing (default 45) |
 | Safety interval | Sync at least this often, in minutes (default 5) |
-| Excluded folders | Folders that are never synced |
+| Excluded folders | Folders that are never synced, in either direction |
 | Trash on remote delete | Send remotely-deleted notes to `.trash` (recommended) |
-| Auto-lock | Forget the passphrase after N idle minutes (0 = never) |
+| Auto-lock | Forget the vault key after N idle minutes (0 = never) |
 | Debug logging | Verbose diagnostics for bug reports |
 
 `.obsidian/` is never synced, so your plugins and appearance settings stay per-device.
 
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| Obsync: Sync now | Run a sync cycle immediately |
+| Obsync: Lock (forget passphrase) | Forget the vault key; next sync asks again |
+| Obsync: Compact history | Rewrite remote history to one commit (asks first) |
+| Obsync: Copy debug log | Copy diagnostics to the clipboard |
+| Obsync: Change passphrase | Re-lock the vault key under a new passphrase |
+| Obsync: Show recovery key | Reveal the vault key for safekeeping |
+| Obsync: Reset encryption | Last resort when passphrase and recovery key are both lost |
+
+## The security model, in plain language
+
+**One passphrase, chosen by you, protects everything.** It never leaves your device and
+is never written to disk.
+
+**How the encryption is arranged.** Obsync generates a random encryption key for your
+vault and locks *that key* with your passphrase. Every note is encrypted with the vault
+key. This is why syncing is fast: the expensive passphrase step happens once when you
+unlock, not once per note.
+
+**What someone who steals your access token can do.** They can read the encrypted
+files, or delete them. **They cannot read your notes** — those are encrypted with the
+vault key, which the token has nothing to do with. Keep a backup and scope the token to
+one repository, and the damage is limited to something recoverable.
+
+**Where your token is stored.** In the vault's plugin data
+(`.obsidian/plugins/obsync/data.json`), in plain text. Any other plugin you install can
+read it. That is how Obsidian stores plugin settings, and it is exactly why the setup
+above tells you to scope the token to a single repository and use a short expiry.
+
+**What changing your passphrase does and does not protect you from.** Re-wrapping the
+vault key under a new passphrase does **not** protect your data if the old passphrase
+and a copy of the repository were both compromised. Someone who once had both has
+already unwrapped the vault key, and that key still decrypts every note — including
+everything pushed afterwards. Changing the passphrase only shuts out someone who has
+the passphrase but has *not* obtained a copy of the repository.
+
+**Your recovery key is as sensitive as your passphrase.** It is not a second factor —
+it is the vault key itself, written down. Anyone holding it can read everything without
+knowing the passphrase. Store it where you would store the passphrase, and nowhere else.
+
+**The operation that would revoke a leaked vault key is a rekey** — new key, every note
+re-encrypted, old ciphertext force-pushed out of history.
+
+> **Rekey does not exist yet** — see [Not yet built](#not-yet-built). Reset encryption
+> is not a substitute: it also produces a new key, but it keeps only what *this device*
+> can read, so it is a recovery tool rather than a compromise response.
+
+## Platform status
+
+| Platform | Status |
+| --- | --- |
+| Desktop (Windows/macOS/Linux) | Working; verified with a two-vault acceptance run |
+| Android | **Verified on real hardware** — sync, merge, conflicts, history rewrite |
+| iOS | **Not tested.** No known blocker, but nobody has run it |
+
+Treat iOS as unsupported until someone has actually tried it.
+
+## Self-hosted and non-GitHub remotes
+
+Obsync speaks ordinary git over HTTPS, so any **smart-HTTP** git remote should work.
+The token is sent as HTTP Basic auth, exactly as GitHub expects.
+
+**Gitea and Forgejo are expected to work but have not been tested.** Nothing in Obsync
+is GitHub-specific — that is precisely why a personal access token is the only
+onboarding path — but "should work" is not "verified", and no one has run it.
+
+SSH remotes are **not** supported; there is no SSH transport available in the plugin
+environment.
+
+The **CORS proxy** setting exists for exotic self-hosted setups whose endpoints cannot
+be reached directly. It is not needed for GitHub on desktop or Android, both verified.
+If you do use one, be aware that **ciphertext and repository metadata pass through that
+proxy** — never plaintext, but it is a third party in the path.
+
 ## Troubleshooting
 
-**"Write access to repository not granted." (403)**
-Misleading message — it usually means the token cannot see the repository *at all*, not
-that it lacks write permission. Check that the token's **Repository access** list
-includes this repository, and that the URL is spelled exactly right.
-
-**"Your access token may have expired"**
+**"Authentication failed. Your access token may have expired" (401)**
 Generate a new token and paste it into settings. Nothing is lost.
+
+**"Write access to repository not granted." (403)**
+Misleading message from GitHub — it usually means the token cannot see the repository
+*at all*, not that it lacks write permission. Check that the repository is in the
+token's **Repository access** list and that Contents is Read and write.
+
+**"Repository not found" (404)**
+Same underlying cause as the 403 in most cases: a private repository the token cannot
+see reports "not found". Check the URL and the token's repository access list.
 
 **Nothing syncs and there is no error**
 Check the branch. Obsync uses whatever branch the server reports as the repository
@@ -164,22 +374,40 @@ default; the **Default branch** setting is only consulted for a repository with 
 commits yet.
 
 **"Wrong passphrase" on a device that used to work**
-The vault key is shared by every device. If you changed the passphrase elsewhere, use
-the new one here too.
+The vault key is shared by every device. If the vault was created with a different
+passphrase, use that one here.
+
+**The first sync after the device has been idle fails, then works**
+Some phones' DNS takes a moment to come back after idle. Obsync retries once
+automatically; if that is not enough, the next scheduled sync picks it up.
 
 ## Reporting a problem
 
 Turn on **Settings → Obsync → Debug logging**, reproduce the problem, then run
 **Obsync: Copy debug log** and paste the result into your issue. The log records file
-paths, byte counts and short hashes — never note contents, your passphrase, or your
-access token.
+paths, byte counts and short hashes — **never note contents, your passphrase, or your
+access token.**
 
 ## Not yet built
 
-Mobile (Android and iOS), one-click "Connect with GitHub" setup, auto-lock, changing
-your passphrase, re-keying the vault, and compacting history are specified but not
-finished — the first three are release blockers. Filename encryption is under
-consideration. See [CLAUDE.md](CLAUDE.md) for the full milestone list.
+- **iOS** — untested, see above.
+- **Rekey vault** — new vault key, re-encrypt everything, retire the old ciphertext.
+  This is the compromise response, and it is the one gap left: Reset encryption looks
+  similar but keeps only what one device can read, so it recovers rather than revokes.
+- **Filename encryption** — under consideration; see
+  [What the remote can and cannot see](#what-the-remote-can-and-cannot-see).
+
+## Design decisions you may notice
+
+**There is no "Connect with GitHub" button.** It was specified and then deliberately
+dropped. Any version of it — a classic OAuth app or a GitHub App — means registering an
+app identity that the maintainer must keep alive for everyone: if that account is lost
+or compromised, sign-in breaks for every user at once. A fine-grained token has no such
+shared point of failure, works with any Git host, and lets you grant access to exactly
+one repository. It costs a few more minutes of setup, once per device.
+
+**Obsync does not create the repository for you** for the same reason: that convenience
+requires the app identity above.
 
 ## Development
 
@@ -190,8 +418,8 @@ npm test         # unit and integration suites
 npm run build    # typecheck + production bundle
 ```
 
-Copy or symlink the folder into `<vault>/.obsidian/plugins/obsync/` and enable it in
-Obsidian → Community plugins.
+Copy or symlink the folder into `<vault>/.obsidian/plugins/obsync/` and enable it under
+Community plugins.
 
 **WSL note.** `node_modules` cannot serve Windows and Linux at once: esbuild and vitest
 ship native binaries, so installing from WSL and then building from PowerShell (or vice
@@ -200,6 +428,8 @@ all npm commands. `main.js` is plain JavaScript and runs the same whichever prod
 
 `scripts/live-remote-check.mjs` exercises the network boundary against a real private
 repo — see [CLAUDE.md](CLAUDE.md) for what it covers.
+
+Releasing: see [RELEASING.md](RELEASING.md).
 
 ## Design
 
@@ -210,4 +440,4 @@ load-bearing, and it records why.
 
 ## Licence
 
-See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

@@ -107,6 +107,61 @@ describe("working tree and commits", () => {
   });
 });
 
+describe("two writes inside one second", () => {
+  /**
+   * Regression, found in the desktop acceptance run of 2026-08-07 and NOT by this
+   * suite, which could not express it.
+   *
+   * On a conflict the cycle writes the same shadow path twice, milliseconds apart:
+   * the remote blob is checked out, then the local version is re-encrypted over it.
+   * Encryption is size-stable, so the second write has the same byte length as the
+   * first, and both land in the same wall-clock second. isomorphic-git's compareStats
+   * treats that as "unchanged" and hands back the INDEX's oid without re-reading the
+   * file, so statusMatrix reported the local edit as identical to HEAD and it was
+   * never staged. Live effect: the remote kept the other device's version, this
+   * device's edit existed nowhere but its own disk, and the hash index had already
+   * marked it synced, so no later cycle ever retried it.
+   *
+   * The caller passes changedPaths precisely because it has already decided, from the
+   * PLAINTEXT hash index, that these files differ. Re-litigating that with a stat
+   * comparison can only ever produce a false negative.
+   */
+  const sameLength = (a: Uint8Array, b: Uint8Array) => a.length === b.length;
+
+  it("stages the second write even though size and whole-second mtime are unchanged", async () => {
+    const repo = newRepo();
+    await repo.ensureCloned();
+
+    const remoteVersion = bytes("cipher-from-A");
+    await repo.writeWorkingFile("Notes/Ideas.md.gpg", remoteVersion);
+    await repo.commitAll("checkout of the remote blob", ["Notes/Ideas.md.gpg"]);
+
+    // The re-encrypt lands on the same path, in the same second, at the same size.
+    fake.freezeMtime(`${SHADOW_DIR}/Notes/Ideas.md.gpg`);
+    const localVersion = bytes("cipher-from-B");
+    expect(sameLength(localVersion, remoteVersion)).toBe(true);
+    await repo.writeWorkingFile("Notes/Ideas.md.gpg", localVersion);
+
+    const oid = await repo.commitAll("sync (1 changed, 0 deleted) [laptop]", [
+      "Notes/Ideas.md.gpg",
+    ]);
+
+    expect(oid, "the local edit must reach a commit, not be silently dropped").not.toBeNull();
+    expect(await repo.readBlob("Notes/Ideas.md.gpg")).toEqual(localVersion);
+  });
+
+  it("still reports no commit when the caller's paths really are unchanged", async () => {
+    // The other half of the contract: forcing the add must not manufacture empty
+    // commits, or every idle cycle would push one.
+    const repo = newRepo();
+    await repo.ensureCloned();
+    await repo.writeWorkingFile("a.md.gpg", bytes("x"));
+    await repo.commitAll("first", ["a.md.gpg"]);
+
+    expect(await repo.commitAll("second", ["a.md.gpg"])).toBeNull();
+  });
+});
+
 describe("diffTrees", () => {
   it("reports every file as added when there is no earlier commit", async () => {
     const repo = newRepo();
@@ -230,10 +285,75 @@ describe("branch resolution", () => {
   });
 });
 
-describe("not yet implemented", () => {
-  it("refuses compact history rather than silently doing nothing", async () => {
-    // A no-op here would look like success and quietly leave history unsquashed.
-    await expect(newRepo().squashAllHistory()).rejects.toThrow(/M4/);
+/**
+ * The squash primitive. "Compact history" is its first caller; "Rekey vault" will be
+ * the second, re-encrypting the working tree first and then needing exactly this.
+ */
+describe("squashAllHistory", () => {
+  /** push() needs a live remote; everything else here is real isomorphic-git. */
+  class NoPushRepo extends GitRepo {
+    pushes: boolean[] = [];
+    async push(force = false) {
+      this.pushes.push(force);
+    }
+  }
+  const squashRepo = () => new NoPushRepo(asDataAdapter(fake), () => settings);
+
+  async function twoCommitRepo() {
+    const repo = squashRepo();
+    await repo.ensureCloned();
+    await repo.writeWorkingFile("a.md.gpg", bytes("cipher-a"));
+    await repo.commitAll("first");
+    await repo.writeWorkingFile("b.md.gpg", bytes("cipher-b"));
+    const second = await repo.commitAll("second");
+    return { repo, oldHead: second! };
+  }
+
+  it("keeps the tree identical while replacing the history", async () => {
+    const { repo } = await twoCommitRepo();
+    const before = (await repo.listTrackedFiles()).sort();
+
+    const oid = await repo.squashAllHistory("compact 2026-08-07T00:00:00.000Z [laptop]");
+
+    expect(await repo.headOid()).toBe(oid);
+    expect((await repo.listTrackedFiles(oid)).sort()).toEqual(before);
+    // Content, not just paths: a squash that lost bytes would be catastrophic.
+    expect(new TextDecoder().decode(await repo.readBlob("a.md.gpg", oid))).toBe("cipher-a");
+    expect(new TextDecoder().decode(await repo.readBlob("b.md.gpg", oid))).toBe("cipher-b");
+  });
+
+  it("produces a ROOT commit sharing no ancestry with what it replaced", async () => {
+    const { repo, oldHead } = await twoCommitRepo();
+
+    const oid = await repo.squashAllHistory("compact [laptop]");
+
+    // This orphan-ness IS the signal other devices detect. Asserted in exactly the
+    // terms the detector uses, so the two cannot drift apart.
+    expect(await repo.findMergeBase(oldHead, oid)).toBeNull();
+    expect(await repo.isAncestor(oldHead, oid)).toBe(false);
+  });
+
+  it("force-pushes, because a normal push could not replace remote history", async () => {
+    const { repo } = await twoCommitRepo();
+    await repo.squashAllHistory("compact [laptop]");
+    expect(repo.pushes).toEqual([true]);
+  });
+
+  it("carries the caller's message, so rekey can label its own squash", async () => {
+    const { repo } = await twoCommitRepo();
+    const oid = await repo.squashAllHistory("rekey 2026-08-07 [laptop]");
+    // The primitive must stay caller-agnostic; nothing compact-specific baked in.
+    expect(await repo.commitMessage(oid)).toBe("rekey 2026-08-07 [laptop]");
+  });
+
+  it("squashes a single-commit repo without complaint", async () => {
+    const repo = squashRepo();
+    await repo.ensureCloned();
+    await repo.writeWorkingFile("only.md.gpg", bytes("cipher"));
+    await repo.commitAll("first");
+
+    const oid = await repo.squashAllHistory("compact [laptop]");
+    expect(await repo.listTrackedFiles(oid)).toEqual(["only.md.gpg"]);
   });
 });
 

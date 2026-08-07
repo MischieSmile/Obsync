@@ -11,6 +11,13 @@ export const REMOTE = "origin";
 /** Used only when the server tells us nothing — i.e. a repo with no commits. */
 export const FALLBACK_BRANCH = "main";
 
+/**
+ * Files staged per `git.add` call. Small enough that the heartbeat between chunks stays
+ * frequent (~4 s at the measured throughput), large enough that the index is rewritten
+ * a handful of times rather than once per file.
+ */
+export const STAGE_CHUNK = 64;
+
 export type ChangeType = "add" | "modify" | "delete";
 export interface TreeChange {
   path: string;
@@ -26,7 +33,29 @@ export interface TreeChange {
  * driven by an in-memory adapter in tests. Settings arrive via a getter because
  * the user can change the remote or token while the plugin is running.
  */
+/**
+ * Where a commit's time actually went. Logged each cycle, because the 2026-08-07 device
+ * profile found the cost was somewhere non-obvious: `statusMatrix` walking and hashing
+ * the whole working tree, not the encryption or the tree build.
+ */
+export interface CommitStats {
+  /** Paths statusMatrix examined — the whole tree, or just the scoped set. */
+  scanned: number;
+  staged: number;
+  /** statusMatrix: the read-and-hash walk. */
+  walkMs: number;
+  /** The add/remove loop. */
+  stageMs: number;
+  /** git.commit: tree building and object writes. */
+  commitMs: number;
+  /** True when the caller scoped staging to the hash index's changed set. */
+  scoped: boolean;
+}
+
 export class GitRepo {
+  /** Profile of the most recent commitAll. Read by the sync engine for the debug log. */
+  lastCommitStats: CommitStats | null = null;
+
   private fs: ReturnType<typeof createGitFs>;
   private dir = "/";
 
@@ -349,6 +378,16 @@ export class GitRepo {
     }
   }
 
+  /** Commit subject line. Counterpart to commitAuthorName; used for diagnostics. */
+  async commitMessage(oid: string): Promise<string | null> {
+    try {
+      const { commit } = await git.readCommit({ ...this.common, oid });
+      return commit.message.trim();
+    } catch {
+      return null;
+    }
+  }
+
   /** Every path tracked at HEAD. Empty when there are no commits. */
   async listTrackedFiles(ref = "HEAD"): Promise<string[]> {
     try {
@@ -362,26 +401,145 @@ export class GitRepo {
    * Stage every difference between the working tree and HEAD, then make ONE commit.
    * Returns null when there was nothing to commit.
    */
-  async commitAll(message: string): Promise<string | null> {
-    const status = await git.statusMatrix({ ...this.common });
-    let staged = 0;
+  /**
+   * Stage and commit. `changedPaths` scopes staging to the repo paths the caller knows
+   * can differ from HEAD; omit (or pass null) for a full working-tree walk.
+   *
+   * A scoped caller MUST include every path it may have written, not just notes —
+   * `.vault-key.gpg` is written through vaultKeyStore and would otherwise never be
+   * committed on a first sync, leaving other devices unable to unlock.
+   */
+  async commitAll(
+    message: string,
+    changedPaths?: readonly string[] | null,
+    onProgress?: () => void
+  ): Promise<string | null> {
+    const staged = await this.stageWorkingTree(changedPaths, onProgress);
+    if (staged === 0) return null;
+    const started = Date.now();
+    const oid = await git.commit({ ...this.common, message, author: this.author() });
+    if (this.lastCommitStats) this.lastCommitStats.commitMs = Date.now() - started;
+    return oid;
+  }
 
+  /**
+   * Bring the index in line with the working tree. Returns how many paths changed.
+   *
+   * `changedPaths` is the caller's hash-index verdict: the exact set of repo paths that
+   * can possibly differ from HEAD. When supplied, `statusMatrix` is scoped to just
+   * those paths. That matters a lot — see lastCommitStats and CLAUDE.md's cycle
+   * profile: an unscoped statusMatrix walks and SHA-1s EVERY file in the working tree,
+   * so on a 300-note vault it dominated the cycle even when one note had changed.
+   * Passing null keeps the old full-scan behaviour, which is still what a rewrite or a
+   * rekey wants.
+   *
+   * ## Scoped staging must NOT re-litigate the caller's verdict
+   *
+   * In scoped mode every present path is added unconditionally, rather than being
+   * filtered by statusMatrix's head/workdir columns first. This is load-bearing, not
+   * belt-and-braces.
+   *
+   * isomorphic-git decides "unchanged" with `compareStats`, which compares size and
+   * mtime **truncated to whole seconds** — the nanosecond fields are normalised and
+   * then never looked at — and it implements none of real git's racy-clean re-check.
+   * So two writes to one path inside the same second, at the same size, are invisible
+   * to it: it hands back the index's oid without ever reading the file.
+   *
+   * The sync cycle produces exactly that pattern on a conflict. It checks the remote
+   * blob out into the shadow tree, then re-encrypts the local version over the same
+   * path milliseconds later, and encryption is size-stable. Measured live on
+   * 2026-08-07: both writes 124 bytes, `.648` and `.649` of the same second. The local
+   * edit was never staged, the remote kept the other device's version, and because the
+   * hash index had already marked the note synced nothing ever retried — the next
+   * remote edit resolved as remote-wins and destroyed it.
+   *
+   * The caller derived `changedPaths` from PLAINTEXT hashes, which is the authoritative
+   * answer. Asking a stat comparison to second-guess it can only ever produce a false
+   * negative, and a false negative here silently loses a note. `git.add` always reads
+   * and re-hashes, so forcing the add is what makes staging honest.
+   *
+   * The cost of forcing it is re-hashing a handful of small files that turn out to be
+   * unchanged; `staged` is therefore recounted from the index afterwards so an idle
+   * cycle still commits nothing.
+   */
+  private async stageWorkingTree(
+    changedPaths?: readonly string[] | null,
+    onProgress?: () => void
+  ): Promise<number> {
+    // One cache shared by every call below. isomorphic-git otherwise re-reads and
+    // re-parses .git/index on each operation, which through the fs adapter is the
+    // expensive part. Scoped to this invocation rather than the repo's lifetime, so a
+    // stale cache can never outlive the staging it was built for.
+    const cache = {};
+    const walkStarted = Date.now();
+    const status =
+      changedPaths == null
+        ? await git.statusMatrix({ ...this.common, cache })
+        : await git.statusMatrix({ ...this.common, cache, filepaths: [...changedPaths] });
+    const walkMs = Date.now() - walkStarted;
+    onProgress?.();
+
+    const scoped = changedPaths != null;
+    const stageStarted = Date.now();
+    const toAdd: string[] = [];
+    const toRemove: string[] = [];
     for (const [filepath, head, workdir] of status) {
+      // Absence is the one thing the stat shortcut cannot get wrong, so the workdir
+      // column is still trustworthy for telling a deletion from a write.
       if (workdir === 0) {
-        if (head !== 0) {
-          await git.remove({ ...this.common, filepath });
-          staged++;
-        }
+        if (head !== 0) toRemove.push(filepath);
         continue;
       }
-      // 1/1 in the head/workdir columns means identical to HEAD; nothing to stage.
-      if (head === 1 && workdir === 1) continue;
-      await git.add({ ...this.common, filepath });
-      staged++;
+      // 1/1 in the head/workdir columns means identical to HEAD. Honour that only in
+      // full-scan mode; in scoped mode it is exactly the verdict we must not trust.
+      if (!scoped && head === 1 && workdir === 1) continue;
+      toAdd.push(filepath);
     }
 
-    if (staged === 0) return null;
-    return git.commit({ ...this.common, message, author: this.author() });
+    // Batched adds rather than one call per file. Measured on device 2026-08-07:
+    // per-file adds cost ~240 ms each on a 300-note vault — 72 s of a 111 s cycle —
+    // because every call rewrote the whole index. Batching collapses that to one index
+    // write per chunk. `git.add` takes string | string[]; `git.remove` does not, but
+    // deletions are rare enough that the loop is fine.
+    //
+    // CHUNKED rather than one giant call, so `onProgress` can fire between chunks.
+    // A single call would be marginally faster but would run for tens of seconds with
+    // no heartbeat, and the supersession logic reaps cycles that stop making progress —
+    // a healthy initial sync must never look stalled. Correctness of the heartbeat wins
+    // over the last few percent of throughput.
+    for (let i = 0; i < toAdd.length; i += STAGE_CHUNK) {
+      await git.add({ ...this.common, cache, filepath: toAdd.slice(i, i + STAGE_CHUNK) });
+      onProgress?.();
+    }
+    for (const filepath of toRemove) {
+      await git.remove({ ...this.common, cache, filepath });
+      onProgress?.();
+    }
+
+    // In full-scan mode statusMatrix already filtered to real differences, so the
+    // counts are the answer. In scoped mode they are not: every present path was added
+    // whether or not it differed, so ask the INDEX what actually changed relative to
+    // HEAD. Without this an idle cycle — which always names .vault-key.gpg — would
+    // commit and push an identical tree every time.
+    //
+    // Only the stage column is consulted. It was just written by git.add from the file
+    // contents, so unlike the workdir column it cannot be stale. The shared cache means
+    // this re-reads the in-memory index rather than the fs adapter.
+    const staged = scoped
+      ? (await git.statusMatrix({ ...this.common, cache, filepaths: [...changedPaths!] })).filter(
+          ([, head, , stage]) => (head === 0 ? stage !== 0 : stage !== 1)
+        ).length
+      : toAdd.length + toRemove.length;
+
+    this.lastCommitStats = {
+      scanned: status.length,
+      staged,
+      walkMs,
+      stageMs: Date.now() - stageStarted,
+      commitMs: 0,
+      scoped,
+    };
+    return staged;
   }
 
   async push(force = false): Promise<void> {
@@ -389,9 +547,37 @@ export class GitRepo {
     if (result.error) throw new Error(`Push rejected: ${result.error}`);
   }
 
-  /** M4. Squash all history into a single commit and force-push. */
-  async squashAllHistory(): Promise<void> {
-    throw new Error("Compact history is not implemented yet (M4)");
+  /**
+   * Replace ALL history with one root commit holding the current working tree, then
+   * force-push. Returns the new commit oid.
+   *
+   * Force-pushing a root commit is what actually removes the old blobs from the
+   * remote's history — a normal commit on top would leave every previous version
+   * readable, which is why this shape (not "commit a squashed tree on top") is the one
+   * that matters.
+   *
+   * **Reusable primitive, deliberately.** "Compact history" calls it as-is. "Rekey
+   * vault" (post-release) is the second caller: it will re-encrypt the whole working
+   * tree under a new master key FIRST and then needs exactly this squash+force-push to
+   * retire the old ciphertext. So this makes no compact-specific assumptions — it
+   * commits whatever is in the shadow working tree and takes the message from the
+   * caller. Do not add compact-only logic here.
+   *
+   * It touches only ciphertext already on disk: no decryption, so **no unlocked
+   * session is required**.
+   */
+  async squashAllHistory(message: string): Promise<string> {
+    // Full walk on purpose: a squash/rekey re-commits the entire tree, not a delta.
+    await this.stageWorkingTree(null);
+
+    // parent: [] makes this a ROOT commit — no ancestry to the history being replaced.
+    // That orphan-ness is exactly what other devices detect as "history rewritten".
+    const oid = await git.commit({ ...this.common, message, author: this.author(), parent: [] });
+
+    const branch = await this.branchName();
+    await git.writeRef({ ...this.common, ref: `refs/heads/${branch}`, value: oid, force: true });
+    await this.push(true);
+    return oid;
   }
 
   private async ensureShadowDir(): Promise<void> {

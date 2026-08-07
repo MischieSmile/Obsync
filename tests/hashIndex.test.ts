@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { HashIndex, sha256Hex } from "../src/hashIndex";
 import { asDataAdapter, FakeAdapter } from "./fakeAdapter";
+import { PNG_1X1, VALID_UTF8_BINARY, WITH_NULS, sameBytes } from "./binaryFixtures";
 
 const DATA_DIR = ".obsidian/plugins/obsync";
 const encoder = new TextEncoder();
@@ -193,5 +194,58 @@ describe("persistence", () => {
     await index.setSynced("a.md", bytes("alpha"));
     await expect(index.save()).resolves.toBeUndefined();
     expect(fake.snapshot()).toContain(`${DATA_DIR}/index.json`);
+  });
+});
+
+/**
+ * Binary safety. `sha256Hex` must hash raw bytes: two distinct binaries can decode to
+ * the SAME string under UTF-8 replacement, so a string-based hash would treat them as
+ * identical and one of them would silently never sync.
+ */
+describe("binary content", () => {
+  it("distinguishes binaries that collapse to the same decoded string", async () => {
+    const a = new Uint8Array([0xff, 0xfe]);
+    const b = new Uint8Array([0xff, 0xff]);
+    // Both decode to the same replacement characters...
+    expect(new TextDecoder().decode(a)).toBe(new TextDecoder().decode(b));
+    // ...but must hash differently, or change detection breaks for binary files.
+    expect(await sha256Hex(a)).not.toBe(await sha256Hex(b));
+  });
+
+  it("detects a one-byte change inside an image", async () => {
+    const index = newIndex();
+    await index.setSynced("Attachments/pic.png", PNG_1X1);
+
+    const tweaked = new Uint8Array(PNG_1X1);
+    tweaked[40] ^= 0x01;
+
+    expect(await index.hasChanged("Attachments/pic.png", PNG_1X1)).toBe(false);
+    expect(await index.hasChanged("Attachments/pic.png", tweaked)).toBe(true);
+  });
+
+  it("stores and returns binary base snapshots byte-identically", async () => {
+    const index = newIndex();
+    for (const [path, data] of [
+      ["Attachments/pic.png", PNG_1X1],
+      ["Attachments/odd.bin", WITH_NULS],
+      ["Attachments/clip.mp3", VALID_UTF8_BINARY],
+    ] as const) {
+      await index.setSynced(path, data);
+      const back = await index.readBaseBytes(path);
+      expect(back, path).not.toBeNull();
+      expect(sameBytes(back!, data), `${path} must survive unchanged`).toBe(true);
+    }
+  });
+
+  it("survives a save/load cycle with binary entries", async () => {
+    const first = newIndex();
+    await first.setSynced("Attachments/pic.png", PNG_1X1);
+    await first.save();
+
+    const second = newIndex();
+    await second.load();
+
+    expect(await second.hasChanged("Attachments/pic.png", PNG_1X1)).toBe(false);
+    expect(sameBytes((await second.readBaseBytes("Attachments/pic.png"))!, PNG_1X1)).toBe(true);
   });
 });

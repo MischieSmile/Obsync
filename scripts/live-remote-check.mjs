@@ -310,6 +310,48 @@ async function run() {
     fail("non-fast-forward handling", e);
   }
 
+  // ---- 7. History rewrite (compact / future rekey) and the recovery signal.
+  heading("7. Rewritten history: force-pushed root commit, and what device A sees");
+  try {
+    const beforeRewrite = await deviceA.headOid();
+
+    // Device B compacts: one root commit holding the current tree, force-pushed.
+    await deviceB.fetchRemote();
+    await deviceB.fastForwardIfPossible();
+    const root = await deviceB.squashAllHistory(`compact ${new Date().toISOString()} [live-check-B]`);
+    ok("device B squashed and force-pushed", `root commit ${root.slice(0, 8)}`);
+
+    // The question that decides whether recovery can even begin: does fetch deliver a
+    // non-fast-forward tracking ref, or refuse? (Answered locally against
+    // git-http-backend too, but this is the real server.)
+    const { remoteOid } = await deviceA.fetchRemote();
+    if (remoteOid === root) {
+      ok("device A fetched the rewritten head", `tracking ref moved to ${root.slice(0, 8)}`);
+    } else {
+      fail(
+        "device A did NOT receive the rewritten head",
+        new Error(`expected ${root.slice(0, 8)}, tracking ref is ${String(remoteOid).slice(0, 8)}`)
+      );
+      info("Recovery can never start if fetch does not deliver the new head.");
+      info("Fix belongs in GitRepo.fetchRemote, not in the merge logic.");
+    }
+
+    // And that the engine's structural discriminator fires: no shared ancestry.
+    if (beforeRewrite && remoteOid) {
+      const base = await deviceA.findMergeBase(beforeRewrite, remoteOid);
+      if (base === null) {
+        ok("rewrite is detectable", "no merge base with the pre-rewrite head, as the engine expects");
+      } else {
+        fail("rewrite NOT detectable", new Error(`unexpected merge base ${base.slice(0, 8)}`));
+        info("syncEngine classifies a rewrite by findMergeBase() === null; that test just failed.");
+      }
+    }
+    info("NOTE: the remote is now a single root commit. That is a valid resting state,");
+    info("and --cleanup still works from here.");
+  } catch (e) {
+    fail("history rewrite scenario", e);
+  }
+
   heading("Summary");
   for (const r of results) line(`  ${r.status.padEnd(5)} ${r.name}`);
   const failed = results.filter((r) => r.status === "FAIL").length;

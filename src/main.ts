@@ -1,9 +1,11 @@
-import { App, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
-import zxcvbn from "zxcvbn";
-import { PassphraseSession, type PassphrasePrompt } from "./crypto";
+import { App, Menu, Modal, Notice, Plugin, Setting, TFile } from "obsidian";
+import { VAULT_KEY_PATH, PassphraseSession, type PassphrasePrompt } from "./crypto";
 import { GitRepo, explainRemoteError } from "./git";
 import { createObsidianHttp } from "./http";
 import { HashIndex } from "./hashIndex";
+import { describeStrength, scorePassphrase } from "./passphraseStrength";
+import { coalesce } from "./lifecycle";
+import { formatRecoveryKey } from "./recoveryKey";
 import { DebugLog } from "./log";
 import { describeError } from "./redact";
 import { ObsyncSettings, DEFAULT_SETTINGS, ObsyncSettingTab } from "./settings";
@@ -12,8 +14,6 @@ import { SyncEngine, type SyncStatus, type VaultIO } from "./syncEngine";
 /** Plugin data lives here; the shadow repo is a subdirectory of it. */
 const DATA_DIR = ".obsidian/plugins/obsync";
 
-/** zxcvbn score required for a new passphrase. The passphrase IS the security model. */
-const MIN_PASSPHRASE_SCORE = 3;
 
 export default class ObsyncPlugin extends Plugin {
   settings: ObsyncSettings;
@@ -23,6 +23,8 @@ export default class ObsyncPlugin extends Plugin {
   index: HashIndex;
   log: DebugLog;
   private statusBar: HTMLElement | null = null;
+  /** One recovery-key offer per unlock, not one per status change. */
+  private recoveryOfferShown = false;
   private status: SyncStatus = { kind: "idle" };
 
   async onload() {
@@ -37,7 +39,17 @@ export default class ObsyncPlugin extends Plugin {
     this.repo = new GitRepo(this.app.vault.adapter, () => this.settings, createObsidianHttp());
     this.index = new HashIndex(this.app.vault.adapter, DATA_DIR);
     this.session = new PassphraseSession(this);
-    this.session.configure(this.repo.vaultKeyStore(), new ModalPassphrasePrompt(this.app));
+    this.session.configure(this.repo.vaultKeyStore(), new ModalPassphrasePrompt(this.app), {
+      // A recovery key is validated by decrypting something the vault actually made.
+      read: async () => {
+        for (const path of await this.repo.listTrackedFiles()) {
+          if (path === VAULT_KEY_PATH) continue;
+          const blob = await this.repo.readBlobIfPresent(path);
+          if (blob) return blob;
+        }
+        return null; // Nothing synced yet — see recoveryKeyOpensVault.
+      },
+    });
 
     this.engine = new SyncEngine({
       session: this.session,
@@ -48,12 +60,40 @@ export default class ObsyncPlugin extends Plugin {
       getSettings: () => this.settings,
       notify: (message) => new Notice(message),
       registerInterval: (id) => this.registerInterval(id),
-      onStatus: (status) => this.renderStatus(status),
+      onStatus: (status) => {
+        this.renderStatus(status);
+        // Every unlock path ends in a status change, so hooking here covers all three
+        // prompting triggers at once. Wiring it to the individual sync call sites
+        // instead is what left manual and resume without the offer — see the method.
+        this.offerPassphraseAfterRecovery();
+      },
     });
 
     // Sync without opening settings, and see at a glance whether work is pending —
     // which is what gives you confidence to quit.
-    this.addRibbonIcon("refresh-cw", "Obsync: sync now", () => this.engine.requestSync("manual"));
+    const ribbon = this.addRibbonIcon("refresh-cw", "Obsync: sync now", () => this.engine.requestSync("manual"));
+    // Right-click reaches the other actions without opening settings or the palette.
+    this.registerDomEvent(ribbon, "contextmenu", (event) => {
+      event.preventDefault();
+      const menu = new Menu();
+      menu.addItem((item) =>
+        item.setTitle("Sync now").setIcon("refresh-cw").onClick(() => this.engine.requestSync("manual"))
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle(this.engine.isLocked() ? "Locked — sync to unlock" : "Lock (forget passphrase)")
+          .setIcon("lock")
+          .setDisabled(this.engine.isLocked())
+          .onClick(() => {
+            this.engine.lock();
+            new Notice("Obsync: vault key forgotten.");
+          })
+      );
+      menu.addItem((item) =>
+        item.setTitle("Copy debug log").setIcon("clipboard-copy").onClick(() => this.copyDebugLog())
+      );
+      menu.showAtMouseEvent(event);
+    });
 
     this.statusBar = this.addStatusBarItem();
     this.statusBar.addClass("obsync-status");
@@ -69,12 +109,18 @@ export default class ObsyncPlugin extends Plugin {
       id: "lock",
       name: "Lock (forget passphrase)",
       callback: () => {
-        this.session.lock();
-        new Notice("Obsync: passphrase forgotten.");
+        // Through the engine, so this shares the auto-lock path: it updates the status
+        // bar and, if a cycle is mid-flight, waits for it to settle rather than pulling
+        // the key out from under it.
+        this.engine.lock();
+        new Notice("Obsync: vault key forgotten.");
       },
     });
     this.addCommand({ id: "compact-history", name: "Compact history", callback: () => this.compactHistory() });
     this.addCommand({ id: "copy-debug-log", name: "Copy debug log", callback: () => this.copyDebugLog() });
+    this.addCommand({ id: "change-passphrase", name: "Change passphrase", callback: () => this.changePassphrase() });
+    this.addCommand({ id: "show-recovery-key", name: "Show recovery key", callback: () => this.showRecoveryKey() });
+    this.addCommand({ id: "reset-encryption", name: "Reset encryption", callback: () => this.resetEncryption() });
 
     // Mark files dirty on modify/create/delete/rename -> debounce a sync.
     this.registerEvent(this.app.vault.on("modify", (f) => f instanceof TFile && this.engine.markDirty(f.path)));
@@ -87,6 +133,7 @@ export default class ObsyncPlugin extends Plugin {
       if (this.settings.repoUrl) {
         try {
           await this.engine.startupSync(); // fetch -> unlock -> merge -> push leftovers
+          this.offerPassphraseAfterRecovery();
         } catch (e) {
           const advice = explainRemoteError(e);
           new Notice(advice ? `Obsync: ${advice}` : "Obsync: working offline — will sync when possible.");
@@ -102,7 +149,40 @@ export default class ObsyncPlugin extends Plugin {
       this.engine.startScheduler();
     });
 
-    // TODO(M3): also trigger sync on app resume/visibility change for mobile.
+    this.registerLifecycleEvents();
+  }
+
+  /**
+   * Mobile lifecycle. Obsidian's API has NO foreground/background or resume event —
+   * the only lifecycle hook it exposes is `workspace.on('quit')`, which is a desktop
+   * quit signal — so this is driven from DOM events instead. No new dependency: these
+   * are plain WebView events, and Capacitor is not involved.
+   *
+   * Measured on Android (see CLAUDE.md G1): `onunload` does NOT fire when the app is
+   * swiped away, so quit semantics cannot be relied on for the last push. Visibility
+   * is the signal that actually arrives.
+   */
+  private registerLifecycleEvents() {
+    // Measured on Android: one foreground transition delivers 2-3 resume signals across
+    // these listeners. Coalesce at the source so consumers get one logical resume —
+    // see src/lifecycle.ts.
+    const onResume = coalesce(() => this.engine.onAppResume());
+    const onHide = coalesce(() => this.engine.onAppHide());
+
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "visible") onResume();
+      else onHide();
+    });
+
+    // Chromium's Page Lifecycle API. `resume` is additive to visibilitychange, but
+    // `freeze` is deliberately NOT wired to the push: it fires as execution stops, so
+    // starting a request there guarantees it stalls. Log only. See onAppFreeze.
+    if ("onfreeze" in document) {
+      this.registerDomEvent(document, "freeze" as keyof DocumentEventMap, () => this.engine.onAppFreeze());
+    }
+    if ("onresume" in document) {
+      this.registerDomEvent(document, "resume" as keyof DocumentEventMap, () => onResume());
+    }
   }
 
   async onunload() {
@@ -115,13 +195,21 @@ export default class ObsyncPlugin extends Plugin {
     const el = this.statusBar;
     if (!el) return;
 
-    el.removeClass("obsync-status-error");
+    el.removeClasses(["obsync-status-error", "obsync-status-pending", "obsync-status-locked"]);
     switch (status.kind) {
       case "syncing":
         el.setText("Obsync: syncing…");
         el.setAttr("aria-label", "Obsync is syncing. Click to sync now.");
         break;
       case "synced": {
+        // Edits made since that sync are the more useful thing to show: "synced 2m ago"
+        // while three notes sit unpushed reads as done when it is not.
+        if (this.engine?.hasPendingWork()) {
+          el.addClass("obsync-status-pending");
+          el.setText("Obsync: changes pending");
+          el.setAttr("aria-label", "Edits are waiting to sync. Click to sync now.");
+          break;
+        }
         const summary =
           status.changed === 0 && status.deleted === 0
             ? "up to date"
@@ -135,7 +223,27 @@ export default class ObsyncPlugin extends Plugin {
         el.setText("Obsync: sync failed");
         el.setAttr("aria-label", `${status.message} Click to retry.`);
         break;
+      case "locked":
+        el.addClass("obsync-status-locked");
+        // The single, quiet indication that auto-lock has fired. Background syncing is
+        // suppressed while locked, so without this the plugin would just look asleep.
+        // `pending` matters: "locked" on its own reads as a resting state, and edits
+        // waiting on an unlock must never be mistaken for saved work.
+        el.setText(status.pending ? "Obsync: locked — changes pending" : "Obsync: locked");
+        el.setAttr(
+          "aria-label",
+          status.pending
+            ? "Obsync is locked and has unsynced changes. Click to unlock and sync."
+            : "Obsync is locked. Click to unlock and sync."
+        );
+        break;
       default:
+        if (this.engine?.hasPendingWork()) {
+          el.addClass("obsync-status-pending");
+          el.setText("Obsync: changes pending");
+          el.setAttr("aria-label", "Edits are waiting to sync. Click to sync now.");
+          break;
+        }
         el.setText("Obsync: idle");
         el.setAttr("aria-label", "Click to sync now.");
     }
@@ -151,9 +259,151 @@ export default class ObsyncPlugin extends Plugin {
     new Notice(`Obsync: copied ${contents.split("\n").length} log lines to the clipboard.`);
   }
 
-  private async compactHistory() {
+  /**
+   * Ask for a NEW passphrase through the same zxcvbn gate as creation. Returns null if
+   * the user cancels. Used by Change passphrase and Reset encryption, so neither can
+   * drift from the strength rule applied at setup.
+   */
+  /**
+   * `changing` only affects the copy. Reset encryption genuinely mints a first
+   * passphrase for a brand-new key, so it keeps the create wording; Change passphrase
+   * is replacing one that already works and says so.
+   */
+  private askNewPassphrase(changing = false): Promise<string | null> {
+    return new Promise((resolve) => {
+      new PassphraseModal(this.app, { create: true, retry: false, changing }, resolve).open();
+    });
+  }
+
+  async changePassphrase() {
+    if (this.engine.isLocked()) {
+      new Notice("Obsync: unlock the vault first — changing the passphrase needs the current one.");
+      return;
+    }
+    const next = await this.askNewPassphrase(true);
+    if (next === null) return;
     try {
-      await this.engine.compactHistory();
+      await this.engine.changePassphrase(next);
+      new Notice("Obsync: passphrase changed. Other devices will ask for the new one.");
+    } catch (e) {
+      new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
+    }
+  }
+
+  /** Reveal the vault key once, formatted for writing down. Never persisted by us. */
+  async showRecoveryKey() {
+    if (this.engine.isLocked()) {
+      new Notice("Obsync: unlock the vault first — the recovery key is the vault key.");
+      return;
+    }
+    const formatted = await formatRecoveryKey(this.session.get().data);
+    new RecoveryKeyModal(this.app, formatted).open();
+  }
+
+  async resetEncryption() {
+    const confirmed = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Reset encryption?",
+          body: [
+            "This replaces the vault's encryption with a new key, using THIS device's " +
+              "files as the new source of truth. Use it only if the passphrase and the " +
+              "recovery key are both lost.",
+            "Your other devices will ask for the new passphrase, then re-upload any " +
+              "changes of their own that had not synced yet. Anything else on them is " +
+              "replaced by this device's version — including a note they had already " +
+              "synced, if this device holds a different copy of it.",
+            "Anything that exists ONLY on the remote — encrypted, with no device holding " +
+              "a readable copy — becomes permanently unreadable. That is unavoidable: " +
+              "without the old key nothing can decrypt it.",
+            "The old passphrase and the old recovery key stop working immediately.",
+          ],
+          confirmText: "Reset encryption",
+        },
+        resolve
+      ).open();
+    });
+    if (!confirmed) return;
+
+    const next = await this.askNewPassphrase();
+    if (next === null) return;
+
+    const notice = new Notice("Obsync: re-encrypting vault…", 0);
+    try {
+      const { reEncrypted } = await this.engine.resetEncryption(next, (done, total) => {
+        notice.setMessage(`Obsync: re-encrypting ${done}/${total}…`);
+      });
+      notice.hide();
+      new Notice(`Obsync: encryption reset — ${reEncrypted} note(s) re-encrypted and pushed.`);
+      await this.showRecoveryKey();
+    } catch (e) {
+      notice.hide();
+      new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
+    }
+  }
+
+  /**
+   * After a recovery-key unlock, offer to set a passphrase. This is the point of the
+   * feature — the complete forgot-my-passphrase recovery, with no note touched — so it
+   * is one click, offered rather than forced.
+   *
+   * Driven from `onStatus`, i.e. once per status change, and made idempotent here
+   * rather than at the call site. It used to be invoked from exactly one place — after
+   * `startupSync()` — so a recovery-key unlock triggered by "Sync now" or by app resume
+   * silently produced no offer, which is very likely the moment a user actually reaches
+   * for their recovery key. There are five manual-sync call sites; hooking the single
+   * status callback is what stops a sixth from missing it.
+   */
+  offerPassphraseAfterRecovery() {
+    if (!this.session.wasOpenedWithRecoveryKey()) {
+      // Locked again, or opened with a passphrase: re-arm so the NEXT recovery unlock
+      // still gets its offer.
+      this.recoveryOfferShown = false;
+      return;
+    }
+    // The flag stays true for the whole session, so without this the offer would
+    // reappear after every sync rather than once per recovery unlock.
+    if (this.recoveryOfferShown) return;
+    this.recoveryOfferShown = true;
+
+    const notice = new Notice("Obsync: unlocked with your recovery key. Set a new passphrase?", 15000);
+    notice.noticeEl.addClass("obsync-clickable");
+    notice.noticeEl.addEventListener("click", () => {
+      notice.hide();
+      void this.changePassphrase();
+    });
+  }
+
+  async compactHistory() {
+    // Manual only, and irreversible on the remote: always confirm first.
+    const confirmed = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Compact history?",
+          body: [
+            "This replaces the entire history in the remote repository with a single " +
+              "commit holding the current encrypted contents. Older versions of your " +
+              "notes stop being recoverable from the remote.",
+            "Every other device will detect the rewrite on its next sync and re-download " +
+              "the vault. Nothing is lost — unsynced edits on those devices are pushed " +
+              "back on top — but the next sync there will be slow.",
+            "One thing can come back: if you deleted a note on another device and that " +
+              "device has not synced yet, the deletion is lost and the note reappears. " +
+              "The history that recorded it is what this replaces. Delete it again after.",
+            "Sync your other devices first if any of them have unpushed changes.",
+          ],
+          confirmText: "Compact history",
+        },
+        resolve
+      ).open();
+    });
+    if (!confirmed) return;
+
+    try {
+      const oid = await this.engine.compactHistory();
+      new Notice(`Obsync: history compacted to a single commit (${oid.slice(0, 8)}).`);
     } catch (e) {
       new Notice(`Obsync: ${describeError(e, [this.settings.authToken])}`);
     }
@@ -215,7 +465,7 @@ class ObsidianVaultIO implements VaultIO {
 class ModalPassphrasePrompt implements PassphrasePrompt {
   constructor(private app: App) {}
 
-  ask(options: { create: boolean; retry: boolean }): Promise<string | null> {
+  ask(options: { create: boolean; retry: boolean; badRecoveryKey?: boolean }): Promise<string | null> {
     return new Promise((resolve) => {
       new PassphraseModal(this.app, options, resolve).open();
     });
@@ -234,7 +484,18 @@ class PassphraseModal extends Modal {
 
   constructor(
     app: App,
-    private options: { create: boolean; retry: boolean },
+    private options: {
+      create: boolean;
+      retry: boolean;
+      badRecoveryKey?: boolean;
+      /**
+       * Replacing a passphrase that already works, rather than choosing the first one.
+       * The two need different copy: first-run warns that a forgotten passphrase makes
+       * the notes unreadable, which is both untrue and alarming when you are simply
+       * rotating one — and it omits what a change actually does.
+       */
+      changing?: boolean;
+    },
     private resolve: (value: string | null) => void
   ) {
     super(app);
@@ -246,10 +507,28 @@ class PassphraseModal extends Modal {
     contentEl.addClass("obsync-passphrase-modal");
 
     contentEl.createEl("h2", {
-      text: this.options.create ? "Set your Obsync passphrase" : "Enter your Obsync passphrase",
+      text: this.options.changing
+        ? "Change your Obsync passphrase"
+        : this.options.create
+          ? "Set your Obsync passphrase"
+          : "Enter your Obsync passphrase",
     });
 
-    if (this.options.create) {
+    if (this.options.changing) {
+      contentEl.createEl("p", {
+        text:
+          "This replaces the passphrase that unlocks your vault key. No note is " +
+          "re-encrypted, so it takes effect immediately. Your other devices will ask " +
+          "for the new passphrase the next time they unlock. Any recovery key you have " +
+          "written down still works — it is the vault key itself, which does not change.",
+      });
+      contentEl.createEl("p", {
+        text:
+          "This does NOT protect your data if the old passphrase and a copy of the " +
+          "repository were both compromised: whoever had both already holds the vault " +
+          "key, and it still decrypts everything, including notes you push afterwards.",
+      });
+    } else if (this.options.create) {
       contentEl.createEl("p", {
         text:
           "This passphrase protects the key that encrypts every note before it leaves " +
@@ -258,9 +537,29 @@ class PassphraseModal extends Modal {
           "passphrase on every device. Use a long passphrase of several random words.",
       });
     }
-    if (this.options.retry) {
-      const warning = contentEl.createEl("p", { text: "That passphrase didn't match. Try again." });
+    if (this.options.badRecoveryKey) {
+      // The checksum PROVES this is a mistyped key rather than a wrong one, so say so.
+      const warning = contentEl.createEl("p", {
+        text:
+          "That recovery key has a typo — the checksum does not match. Check for " +
+          "swapped or missing characters and try again.",
+      });
       warning.addClass("obsync-error");
+    } else if (this.options.retry) {
+      // Deliberately not "wrong passphrase". The most likely cause is that it WAS
+      // correct and someone changed it on another device; accusing the user of a typo
+      // sends them re-typing a passphrase that will never work again.
+      const warning = contentEl.createEl("p", {
+        text:
+          "That passphrase does not match the current vault key. It may have been " +
+          "changed on another device — try the new one, or your recovery key.",
+      });
+      warning.addClass("obsync-error");
+    }
+    if (!this.options.create) {
+      contentEl.createEl("p", {
+        text: "You can enter your recovery key here instead of the passphrase.",
+      });
     }
 
     const feedback = contentEl.createEl("p");
@@ -290,30 +589,35 @@ class PassphraseModal extends Modal {
     new Setting(contentEl)
       .addButton((button) =>
         button
-          .setButtonText(this.options.create ? "Set passphrase" : "Unlock")
+          .setButtonText(
+            this.options.changing ? "Change passphrase" : this.options.create ? "Set passphrase" : "Unlock"
+          )
           .setCta()
           .onClick(() => this.submit())
       )
       .addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()));
   }
 
-  private showStrength(target: HTMLElement) {
-    if (!this.value) {
+  private async showStrength(target: HTMLElement) {
+    const typed = this.value;
+    if (!typed) {
       target.setText("");
       return;
     }
-    const { score, feedback } = zxcvbn(this.value);
-    const labels = ["very weak", "weak", "fair", "strong", "very strong"];
-    const hint = feedback.warning || feedback.suggestions[0] || "";
-    target.setText(`Strength: ${labels[score]}${hint ? ` — ${hint}` : ""}`);
-    target.toggleClass("obsync-strength-ok", score >= MIN_PASSPHRASE_SCORE);
+    const strength = await scorePassphrase(typed);
+    // The first call loads the dictionaries, so a later keystroke can resolve first.
+    // Drop a stale result rather than flicker an answer for text already replaced.
+    if (this.value !== typed) return;
+    target.setText(describeStrength(strength));
+    target.toggleClass("obsync-strength-ok", strength.meetsRequirement);
   }
 
-  private submit() {
+  private async submit() {
     if (!this.value) return;
 
     if (this.options.create) {
-      if (zxcvbn(this.value).score < MIN_PASSPHRASE_SCORE) {
+      // Unchanged gate: score must reach MIN_PASSPHRASE_SCORE. Only the lookup is async.
+      if (!(await scorePassphrase(this.value)).meetsRequirement) {
         new Notice("Obsync: that passphrase is too weak. Use several random words.");
         return;
       }
@@ -335,6 +639,97 @@ class PassphraseModal extends Modal {
     if (!this.settled) this.resolve(null);
     this.value = "";
     this.confirmValue = "";
+  }
+}
+
+/**
+ * Confirmation for an irreversible, remote-rewriting action. Defaults to Cancel, and
+ * dismissing without choosing resolves false — a destructive action must never happen
+ * because someone tapped outside the dialog.
+ */
+class ConfirmModal extends Modal {
+  private settled = false;
+
+  constructor(
+    app: App,
+    private options: { title: string; body: string[]; confirmText: string },
+    private resolve: (confirmed: boolean) => void
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: this.options.title });
+    for (const paragraph of this.options.body) contentEl.createEl("p", { text: paragraph });
+
+    new Setting(contentEl)
+      .addButton((b) =>
+        b
+          .setButtonText(this.options.confirmText)
+          .setWarning()
+          .onClick(() => this.finish(true))
+      )
+      .addButton((b) => b.setButtonText("Cancel").setCta().onClick(() => this.finish(false)));
+  }
+
+  private finish(confirmed: boolean) {
+    this.settled = true;
+    this.resolve(confirmed);
+    this.close();
+  }
+
+  onClose() {
+    if (!this.settled) this.resolve(false);
+  }
+}
+
+/**
+ * Shows the recovery key once. The plugin never stores it: it is derived from the
+ * in-memory vault key on demand and exists only in this modal and wherever the user
+ * puts it.
+ */
+class RecoveryKeyModal extends Modal {
+  constructor(app: App, private formatted: string) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("obsync-passphrase-modal");
+    contentEl.createEl("h2", { text: "Your recovery key" });
+    contentEl.createEl("p", {
+      text:
+        "Store this in your password manager now. It unlocks this vault WITHOUT the " +
+        "passphrase, so treat it exactly like the passphrase itself — anyone who has it " +
+        "can read every note.",
+    });
+    contentEl.createEl("p", {
+      text:
+        "Obsync does not keep a copy. If you lose both this key and the passphrase, the " +
+        "only way back is Reset encryption, which discards anything only the remote holds.",
+    });
+
+    const box = contentEl.createEl("pre", { text: this.formatted });
+    box.addClass("obsync-recovery-key");
+
+    new Setting(contentEl)
+      .addButton((b) =>
+        b
+          .setButtonText("Copy to clipboard")
+          .setCta()
+          .onClick(async () => {
+            await navigator.clipboard.writeText(this.formatted);
+            new Notice("Obsync: recovery key copied. Paste it somewhere safe now.");
+          })
+      )
+      .addButton((b) => b.setButtonText("I've saved it").onClick(() => this.close()));
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 

@@ -18,6 +18,9 @@ import {
   type VaultKeyStore,
 } from "../src/crypto";
 import * as openpgp from "openpgp";
+import { PNG_1X1, VALID_UTF8_BINARY, WITH_NULS, sameBytes, toHex } from "./binaryFixtures";
+import { formatRecoveryKey } from "../src/recoveryKey";
+import type { CiphertextProbe } from "../src/crypto";
 
 const PASSPHRASE = "correct horse battery staple zebra";
 const WRONG = "incorrect horse battery staple zebra";
@@ -175,7 +178,7 @@ describe("PassphraseSession", () => {
 
     const unlocked = await newSession(store, prompt).ensureUnlocked();
 
-    expect(calls).toEqual([{ create: true, retry: false }]);
+    expect(calls).toEqual([{ create: true, retry: false, badRecoveryKey: false }]);
     expect(unlocked.data.byteLength).toBe(MASTER_KEY_BYTES);
     // The published blob must unwrap to exactly the key we're now using.
     expect((await unwrapMasterKey(current()!, PASSPHRASE)).data).toEqual(unlocked.data);
@@ -188,7 +191,7 @@ describe("PassphraseSession", () => {
     const unlocked = await newSession(store, prompt).ensureUnlocked();
 
     expect(unlocked.data).toEqual(key.data);
-    expect(calls).toEqual([{ create: false, retry: false }]);
+    expect(calls).toEqual([{ create: false, retry: false, badRecoveryKey: false }]);
     expect(store.write).not.toHaveBeenCalled();
   }, 30_000);
 
@@ -198,8 +201,8 @@ describe("PassphraseSession", () => {
 
     expect((await newSession(store, prompt).ensureUnlocked()).data).toEqual(key.data);
     expect(calls).toEqual([
-      { create: false, retry: false },
-      { create: false, retry: true },
+      { create: false, retry: false, badRecoveryKey: false },
+      { create: false, retry: true, badRecoveryKey: false },
     ]);
   }, 30_000);
 
@@ -249,4 +252,160 @@ describe("PassphraseSession", () => {
     await session.ensureUnlocked();
     expect(calls).toHaveLength(2);
   }, 30_000);
+});
+
+/**
+ * Binary payloads. `format: "binary"` should already be byte-safe, but "should be" is
+ * not evidence — vaults contain images and PDFs, and a silent UTF-8 round trip would be
+ * invisible until someone opened a corrupted photo.
+ */
+describe("binary payloads", () => {
+  it("round-trips real binary byte-identically", async () => {
+    const key = generateMasterKey();
+    for (const [name, data] of [
+      ["png", PNG_1X1],
+      ["nul bytes", WITH_NULS],
+      ["valid utf-8 but not text", VALID_UTF8_BINARY],
+    ] as const) {
+      const back = await decryptBytes(await encryptBytes(data, key), key);
+      expect(sameBytes(back, data), `${name} must survive unchanged`).toBe(true);
+      expect(back.length, `${name} length`).toBe(data.length);
+    }
+  });
+
+  it("keeps ciphertext free of the plaintext bytes", async () => {
+    const key = generateMasterKey();
+    const cipher = await encryptBytes(PNG_1X1, key);
+    // The PNG signature must not appear verbatim in the encrypted output.
+    expect(toHex(cipher).includes(toHex(PNG_1X1.subarray(0, 8)))).toBe(false);
+  });
+
+  it("round-trips a 1 MB payload without truncation", async () => {
+    const key = generateMasterKey();
+    const big = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 0xff;
+    const back = await decryptBytes(await encryptBytes(big, key), key);
+    expect(back.length).toBe(big.length);
+    expect(sameBytes(back, big)).toBe(true);
+  });
+});
+
+/**
+ * Recovery key unlock and passphrase change.
+ *
+ * A recovery key IS the vault key, so it bypasses the wrapped blob entirely — which is
+ * exactly what makes it work when the passphrase is lost, and exactly why it has to be
+ * validated against real ciphertext rather than against the blob.
+ */
+describe("recovery key unlock", () => {
+  /** A probe that decrypts only under the true key, as the shadow repo would. */
+  function probeFor(vaultKey: VaultKey) {
+    return {
+      read: async () => encryptBytes(new TextEncoder().encode("a synced note"), vaultKey),
+    };
+  }
+
+  function sessionWith(store: VaultKeyStore, prompt: PassphrasePrompt, probe?: CiphertextProbe) {
+    const session = new PassphraseSession({} as never);
+    session.configure(store, prompt, probe);
+    return session;
+  }
+
+  it("unlocks with a correct recovery key instead of the passphrase", async () => {
+    const { store } = fakeStore(wrapped);
+    const recovery = await formatRecoveryKey(key.data);
+    const { prompt } = fakePrompt([recovery]);
+
+    const session = sessionWith(store, prompt, probeFor(key));
+    const unlocked = await session.ensureUnlocked();
+
+    expect(unlocked.data).toEqual(key.data);
+    expect(session.wasOpenedWithRecoveryKey()).toBe(true);
+    // The wrapped blob is untouched: the passphrase still works too.
+    expect(store.write).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("rejects a recovery key for a DIFFERENT vault by decrypting real ciphertext", async () => {
+    const { store } = fakeStore(wrapped);
+    const stranger = generateMasterKey();
+    const { prompt, calls } = fakePrompt([await formatRecoveryKey(stranger.data), PASSPHRASE]);
+
+    const session = sessionWith(store, prompt, probeFor(key));
+    expect((await session.ensureUnlocked()).data).toEqual(key.data);
+
+    // Re-prompted as a mismatch, NOT as a typo — the checksum was fine.
+    expect(calls[1]).toMatchObject({ retry: true, badRecoveryKey: false });
+    expect(session.wasOpenedWithRecoveryKey()).toBe(false);
+  }, 30_000);
+
+  it("reports a mistyped recovery key as a typo, not a wrong key", async () => {
+    const { store } = fakeStore(wrapped);
+    const good = await formatRecoveryKey(key.data);
+    const chars = [...good];
+    const at = good.length - 8;
+    chars[at] = chars[at] === "7" ? "9" : "7";
+    const { prompt, calls } = fakePrompt([chars.join(""), PASSPHRASE]);
+
+    await sessionWith(store, prompt, probeFor(key)).ensureUnlocked();
+
+    expect(calls[1]).toMatchObject({ badRecoveryKey: true });
+  }, 30_000);
+
+  it("accepts a recovery key unvalidated when the vault has no ciphertext yet", async () => {
+    // Documented behaviour: nothing to test against, so accept and fail later rather
+    // than refuse a correct key because the first sync has not happened.
+    const { store } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([await formatRecoveryKey(key.data)]);
+
+    const session = sessionWith(store, prompt, { read: async () => null });
+    expect((await session.ensureUnlocked()).data).toEqual(key.data);
+  }, 30_000);
+
+  it("still treats an ordinary passphrase as a passphrase", async () => {
+    const { store } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = sessionWith(store, prompt, probeFor(key));
+    expect((await session.ensureUnlocked()).data).toEqual(key.data);
+    expect(session.wasOpenedWithRecoveryKey()).toBe(false);
+  }, 30_000);
+});
+
+describe("changePassphrase", () => {
+  it("re-wraps the SAME key, so no note needs re-encrypting", async () => {
+    const { store, current } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([PASSPHRASE]);
+    const session = new PassphraseSession({} as never);
+    session.configure(store, prompt);
+    const before = await session.ensureUnlocked();
+
+    await session.changePassphrase("a brand new set of words here");
+
+    // Same key, new wrapper: the whole point of O(1).
+    expect(session.get().data).toEqual(before.data);
+    expect((await unwrapMasterKey(current()!, "a brand new set of words here")).data).toEqual(before.data);
+    // And the old passphrase no longer opens it.
+    await expect(unwrapMasterKey(current()!, PASSPHRASE)).rejects.toThrow();
+  }, 60_000);
+
+  it("turns a recovery-key session into a passphrase session", async () => {
+    const { store } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([await formatRecoveryKey(key.data)]);
+    const session = new PassphraseSession({} as never);
+    session.configure(store, prompt, { read: async () => encryptBytes(new Uint8Array([1]), key) });
+    await session.ensureUnlocked();
+    expect(session.wasOpenedWithRecoveryKey()).toBe(true);
+
+    await session.changePassphrase("another perfectly good passphrase");
+
+    // The forgot-my-passphrase recovery is now complete.
+    expect(session.wasOpenedWithRecoveryKey()).toBe(false);
+  }, 60_000);
+
+  it("refuses while locked", async () => {
+    const { store } = fakeStore(wrapped);
+    const { prompt } = fakePrompt([]);
+    const session = new PassphraseSession({} as never);
+    session.configure(store, prompt);
+    await expect(session.changePassphrase("whatever words go here")).rejects.toThrow(/locked/);
+  });
 });

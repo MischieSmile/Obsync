@@ -9,3 +9,9 @@
 
 .obsync-status { cursor: pointer; }
 .obsync-status.obsync-status-error { color: var(--text-error); }
+.obsync-status.obsync-status-pending { color: var(--text-accent); }
+.obsync-status.obsync-status-locked { color: var(--text-muted); }
+.obsync-recovery-key { user-select: all; white-space: pre-wrap; word-break: break-all;
+  font-family: var(--font-monospace); font-size: var(--font-ui-medium); line-height: 1.6;
+  padding: 10px; border-radius: 6px; background: var(--background-secondary); }
+.obsync-clickable { cursor: pointer; }
