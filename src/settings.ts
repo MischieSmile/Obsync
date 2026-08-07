@@ -40,12 +40,32 @@ export class ObsyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     const settings = this.plugin.settings;
-    // Re-arm the timers on every change: the debounce and safety interval must take
-    // effect immediately, and interval 0 must be able to turn the timer OFF without a
-    // restart. Before this, both were read once at plugin load. See restartScheduler.
+    // Everything a setting change has to APPLY happens here, in one place.
+    //
+    // Most settings are read live at the point of use, so saving is enough. Three are
+    // not, and each was a bug before it was a rule:
+    //  - debounce/interval were read once at plugin load (interval 0 could not turn the
+    //    timer off without a restart) -> restartScheduler;
+    //  - autoLockMinutes was armed only by user activity, so enabling it and walking
+    //    away never locked -> applyAutoLockSetting;
+    //  - the resolved branch is cached per session, so pointing at a different repo
+    //    kept syncing to the PREVIOUS repo's default branch -> resetBranchCache.
+    //
+    // The last two react only when their own field changed, so that editing the device
+    // name does not silently extend your auto-lock window or force a branch re-probe.
+    // `applied` is the state we have already reacted to; each onChange mutates
+    // `settings` first and then calls save, so the diff names the field that moved.
+    // See the settings-liveness table in CLAUDE.md for the full sweep.
+    let applied = { ...settings };
     const save = async () => {
       await this.plugin.saveSettings();
+      const autoLockChanged = applied.autoLockMinutes !== settings.autoLockMinutes;
+      const repoUrlChanged = applied.repoUrl !== settings.repoUrl;
+      applied = { ...settings };
+
       this.plugin.engine?.restartScheduler();
+      if (autoLockChanged) this.plugin.engine?.applyAutoLockSetting();
+      if (repoUrlChanged) this.plugin.repo?.resetBranchCache();
     };
 
     new Setting(containerEl).setName("Remote").setHeading();

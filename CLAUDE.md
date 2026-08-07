@@ -638,6 +638,47 @@ re-encrypt this device's vault, force-push; works while LOCKED), **Compact histo
 Rekey vault remains post-release and is deliberately absent rather than
 present-and-broken — see the four-operation table in the security rules.
 
+### Settings liveness — which take effect immediately, and how
+
+**Swept 2026-08-08, after `autoLockMinutes` became the SECOND read-once defect.** The
+rule this establishes: a setting is either read live at the point of use, or it is
+applied explicitly by the settings save handler. **"Reload required" would be an
+acceptable answer if it were stated in the UI; silently doing nothing is not**, and
+twice now a control that looked wired did nothing until a restart.
+
+| setting | applied | mechanism |
+|---|---|---|
+| Repository URL | live | the URL is passed into every fetch/push call, and `ensureCloned` re-registers the remote with `force: true`. **The resolved-branch cache is NOT read live** — the handler calls `resetBranchCache()`; see the bug below |
+| Access token | live | `onAuth` is an arrow that reads `getSettings()` per request, so a token pasted mid-session works |
+| Device name | live | read when each commit message and author is built |
+| CORS proxy | live | spread into every network call |
+| Default branch | live | a fallback only, and `branchName()` deliberately never caches a fallback, so it cannot go stale |
+| Idle delay (debounce) | **applied** | `restartScheduler()`; a debounce already counting down adopts the new delay |
+| Safety interval | **applied** | `restartScheduler()`; `0` genuinely disarms the timer |
+| Excluded folders | live | `isSyncable()` reads the list per path |
+| Trash on remote delete | live | read at each deletion |
+| Auto-lock minutes | **applied** | `applyAutoLockSetting()`; arms on 0→N, re-bases on N→M, disarms on →0 |
+| Debug logging | live | `DebugLog` holds `() => settings.debugLogging`, so it is consulted per event |
+
+Nothing is reload-required. The three "applied" rows react only when their own field
+changed, so editing the device name does not extend your auto-lock window or force a
+branch re-probe. Tests: `tests/settings.test.ts`, which fires the real onChange
+handlers — the stub's `Setting` records callbacks precisely so wiring can be tested,
+since both bugs below were wiring rather than logic.
+
+**The second bug the sweep found.** `resetBranchCache()` carried a doc comment naming
+the case it exists for — "e.g. after the remote URL changes" — and had **zero callers**.
+The branch is resolved from the server's symbolic HEAD and cached for the session, so
+repointing Obsync at a different repository kept syncing under the *previous* repo's
+default branch name until Obsidian restarted. Exactly the failure the never-hardcode-the
+-branch rule was written to prevent, reintroduced through a stale cache.
+
+**Known limitation, not staleness:** changing the repository URL does not rebuild the
+shadow repo, which still holds the old remote's history and tree. Pointing at a genuinely
+different vault is closer to a re-setup than a settings tweak; the branch cache is fixed
+because it silently produces a wrong-but-working sync, whereas a mismatched shadow tree
+surfaces immediately as a divergence the merge path handles.
+
 ## Commands (command palette)
 
 `Obsync: Sync now` • `Obsync: Lock (forget passphrase)` • `Obsync: Compact history` •
@@ -1146,15 +1187,19 @@ commit has actually captured it.
   changes survive on other devices; already-synced content is replaced by this device's
   version. Observed: a previously synced image on B was overwritten and exists nowhere.
 
-### Still open
+### Still open — nothing
 
-**Enabling auto-lock does not arm it.** `restartScheduler()` re-arms the interval and
-debounce only; the auto-lock deadline is armed exclusively by `noteUserActivity()` —
-a vault edit, a manual sync, or an unlock. Set `autoLockMinutes` and walk away without
-touching anything and the vault never locks (watched for 6 minutes). Auto-lock itself is
-correct once armed. This is the same defect class the comment at `syncEngine.ts:279`
-calls out for the old interval bug, and the fix is the same shape: re-arm from the
-settings save handler.
+~~**Enabling auto-lock does not arm it.**~~ **FIXED 2026-08-08.** `restartScheduler()`
+re-armed the interval and debounce only; the auto-lock deadline was armed exclusively by
+`noteUserActivity()` — a vault edit, a manual sync, or an unlock — so setting
+`autoLockMinutes` and walking away never locked the vault (watched for 6 minutes).
+Auto-lock was correct once armed. Now applied from the settings save handler via
+`applyAutoLockSetting()`, mutation-tested in both directions.
+
+Because this was the SECOND read-once defect after the safety interval, every setting
+was then swept for the same shape — see "Settings liveness" above. That sweep found a
+third: `resetBranchCache()` had zero callers, so changing the repository URL kept
+syncing under the previous repo's default branch.
 
 ### Harness notes for whoever repeats this
 

@@ -418,6 +418,27 @@ export class SyncEngine {
     this.armAutoLock();
   }
 
+  /**
+   * Apply a change to `autoLockMinutes` immediately: arm it, re-base it, or disarm it.
+   *
+   * Distinct from `noteUserActivity` at the call site even though the body it needs is
+   * identical, because "the user changed a setting" is not "the user edited a note" and
+   * a future reader must not collapse the two.
+   *
+   * Found by the desktop acceptance run of 2026-08-08: `restartScheduler` re-arms the
+   * interval and the debounce, but nothing armed the auto-lock deadline, which is set
+   * ONLY by `noteUserActivity`. So turning auto-lock on and walking away without
+   * touching anything left the vault unlocked indefinitely — watched for six minutes —
+   * which is precisely the situation the setting exists for. Second instance of the
+   * read-once defect class after the safety interval; see the settings-liveness table
+   * in CLAUDE.md for the sweep that followed.
+   */
+  applyAutoLockSetting(): void {
+    // Turning it OFF must clear an armed deadline even while locked, which is why the
+    // disable branch inside noteUserActivity runs before its isLocked guard.
+    this.noteUserActivity();
+  }
+
   private armAutoLock() {
     this.clearAutoLockTimer();
     const ms = this.autoLockMs;

@@ -1001,6 +1001,44 @@ describe("auto-lock", () => {
     expect(engine.currentStatus().kind).toBe("locked");
   });
 
+  /**
+   * Turning the setting on has to arm the deadline THEN, not at the next vault edit.
+   *
+   * Found on desktop 2026-08-08: restartScheduler re-arms the interval and the debounce
+   * but never touched auto-lock, whose deadline is set only by noteUserActivity. So
+   * "enable auto-lock and walk away" — the exact situation the setting exists for —
+   * left the vault unlocked indefinitely. Second instance of the read-once defect class
+   * after the safety interval, which is why the whole settings surface was swept.
+   */
+  it("arms the deadline when auto-lock is switched ON, with no user activity after", async () => {
+    const { engine, session } = lockEngine(0); // off to begin with
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+    expect(session.isUnlocked()).toBe(true);
+
+    // The user enables it in settings and then touches nothing: no edit, no sync.
+    settings = { ...settings, autoLockMinutes: 0.001 };
+    engine.applyAutoLockSetting();
+
+    await waitFor(() => !session.isUnlocked());
+    expect(engine.currentStatus().kind).toBe("locked");
+  });
+
+  it("disarms an armed deadline when auto-lock is switched OFF", async () => {
+    const { engine, session } = lockEngine(0.02); // 1.2 s, long enough to cancel
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+    expect(session.isUnlocked()).toBe(true);
+
+    settings = { ...settings, autoLockMinutes: 0 };
+    engine.applyAutoLockSetting();
+
+    // Well past the original deadline. A stale timer firing here would be the mirror of
+    // the interval bug: a control that keeps acting after being turned off.
+    await tick(1500);
+    expect(session.isUnlocked(), "switching auto-lock off must cancel the pending lock").toBe(true);
+  });
+
   it("silently skips scheduled cycles while locked — no work, no modal, no notice", async () => {
     const { engine, session, prompts } = lockEngine(0.001);
     vault.put("a.md", "alpha");
