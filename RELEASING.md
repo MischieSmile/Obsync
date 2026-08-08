@@ -31,6 +31,13 @@ The installer downloads exactly these. **Anything else in the repo is not shippe
 which is why the zxcvbn dictionaries have to stay inside `main.js` rather than being a
 separate asset (see CLAUDE.md, G1).
 
+**`main.js` is gitignored on purpose.** It is a build artifact, not source: it does not
+appear in the tree, and the copy you attach to the release is whatever `npm run build`
+just produced. So the release assets come from your working directory, not from a
+`git archive` or the GitHub-generated source zip. Check its byte size against the one
+recorded in the pre-release checklist before attaching, so a stale build cannot ship.
+`manifest.json` and `styles.css` ARE tracked and can be taken from the tree.
+
 ## Repository requirements
 
 | Requirement | Status |
@@ -47,7 +54,7 @@ Required fields for a plugin, all present:
 | --- | --- | --- | --- |
 | `id` | yes | `obsync` | ✅ lowercase, no `obsidian`, does not end in `plugin` |
 | `name` | yes | `Obsync` | ✅ |
-| `version` | yes | `0.1.0` | ⚠️ see "Version to release" below |
+| `version` | yes | `0.2.0` | ✅ matches `package.json` and `versions.json` |
 | `minAppVersion` | yes | `1.4.0` | ✅ |
 | `description` | yes | present | ✅ |
 | `author` | yes | `MischieSmile` | ✅ |
@@ -59,7 +66,7 @@ Required fields for a plugin, all present:
 versions resolve a compatible plugin version. Keep it updated: add
 `"<new plugin version>": "<minAppVersion>"` on every release.
 
-Current `versions.json`: `{ "0.1.0": "1.4.0" }`.
+Current `versions.json`: `{ "0.2.0": "1.4.0" }`.
 
 ## Version to release — DECIDED: `0.2.0`
 
@@ -129,12 +136,14 @@ plugin is public the moment it merges.
 directory will offer Obsync to iOS users, and iOS is completely untested. Either test
 iOS first, or ship desktop+Android through BRAT while that happens.
 
-## Pre-release checklist
+## Part 1 — Verified pre-tag
 
-Run through this before tagging anything.
+Everything here is done and evidenced. Re-run it for the next release; the dates say
+what was true for `0.2.0`.
 
 - [x] `npm run build` passes (typecheck + bundle). — 2026-08-08
-- [x] `npm test` passes. — 319 tests, 2026-08-08
+- [x] `npm test` passes. — 325 tests, 15 files, 2026-08-08 (319 before the two
+      post-smoke fixes)
 - [x] `manifest.json`, `package.json` and `versions.json` all carry the same new
       version. — all three at `0.2.0`
 - [x] `versions.json` has an entry mapping the new version to its `minAppVersion`. —
@@ -146,14 +155,82 @@ Run through this before tagging anything.
       smaller defects. Full verdict table in CLAUDE.md, "Desktop acceptance run".
 - [x] README status block matches reality (platforms, what is not built). — verified
       2026-08-08; Installing section added, directory route marked pending.
-- [ ] **Android smoke test on the current bundle.** NOT DONE. The bundle has changed
-      since the last on-device session: the staging fix, the applyRemoteContent index
-      fix, the public-repo probe, the recovery-key-at-creation offer and the auto-lock
-      arming fix all landed afterwards. None is Android-specific, but that reasoning is
-      exactly what the desktop run just disproved. **Do this before tagging.**
-- [ ] Tag == manifest version, no `v` prefix → the tag must be exactly `0.2.0`.
-- [ ] Release has `main.js`, `manifest.json`, `styles.css` attached as files.
-- [ ] Release marked **pre-release** (this is the BRAT beta, Path A).
+- [x] **Android smoke test on the current bundle.** — done 2026-08-08 on a Xiaomi
+      **M2101K6G** (Redmi Note 10 Pro), **Android 16 / SDK 36**, LineageOS
+      BP4A.251205.006, Obsidian **1.13.4**, WebView Chromium **149.0.7827.114**, against
+      a fresh private GitHub repo verified through the REST API. All five paths that
+      landed after the last on-device session passed, plus **Reset encryption**, which
+      was in the same batch and had also never run on Android. The bundle **loads** —
+      `Buffer`, `require` and `process` are all `undefined` in the WebView, so the
+      polyfill and shim are carrying it. Full verdict table in CLAUDE.md, "Android smoke
+      test". Two defects found and fixed the same day; see below.
+- [x] Repo hygiene sweep — tracked tree clean, no credentials, no real test-run repo
+      URLs, no device serials, no absolute local paths. — 2026-08-08
+- [x] **Release artifact identity, `0.2.0`** — built clean from the tagged tree
+      2026-08-08:
+
+      | | |
+      |---|---|
+      | `main.js` | **1,987,007 bytes** |
+      | sha256 | `467dd794079c7c3b3ee86a841825288786eb691ae1aa5fccfece3f0fc4796b99` |
+
+      Both post-smoke fixes confirmed present in the bundle (`unpublishedCount`,
+      `hasPublishableWork`, `setSynced(notePath, localBytes)`), and the only surviving
+      bare require is `require("obsidian")` — the mobile-load check from CLAUDE.md.
+
+### When a future release must repeat the device smoke test
+
+**Repeat it whenever device-relevant code changed since the last device session.** That
+is nearly everything: the bundle itself, anything touching the fs adapter, lifecycle,
+scheduling, crypto, or the network client.
+
+This is a standing lesson rather than a precaution. Before the 2026-08-08 run the
+argument for skipping it was "none of these changes is Android-specific" — and that is
+the exact reasoning the desktop acceptance run had just disproved, having found a
+data-loss bug the 279-test suite structurally could not express. The Android run then
+found two more. **A green desktop build and a green suite say nothing about a real
+mobile runtime.**
+
+The cheap version is: install the bundle, confirm the plugin LOADS (the highest-value
+single check — `Buffer`/`require`/`process` are all `undefined` in that WebView), then
+one sync, one conflict, one lock/unlock.
+
+## Part 2 — Manual release acts
+
+**These require GitHub credentials and are done by hand.** Kept here so the next release
+does not have to rediscover the order.
+
+1. **Revoke any PATs used during testing.** GitHub → Settings → Developer settings →
+   Personal access tokens → Fine-grained tokens. Test tokens are throwaway by design and
+   may have been pasted into transcripts or logs.
+2. **Delete throwaway test repositories** created for the run.
+3. **Fast-forward `main`** to the release commit and push.
+4. **Tag**, with the tag exactly equal to `manifest.json`'s `version` and **no `v`
+   prefix**, then push the tag.
+5. **Create the GitHub Release** on that tag: title identical to the tag, **pre-release
+   box ticked** for a beta, and attach `main.js`, `manifest.json`, `styles.css` as
+   files. Check `main.js`'s byte size against the pre-release checklist first — it is
+   gitignored, so the only copy is your local build and a stale one would ship silently.
+6. **Tell testers** the BRAT install path (repo URL + *BRAT: Add a beta plugin for
+   testing*).
+
+### Fixed after the Android smoke test, test-covered but not device-verified
+
+Both were found by the 2026-08-08 device run and fixed the same day. **Neither has been
+re-checked on hardware** — no second device session was run. That verification rides on
+the first post-release session, and it is cheap: both are visible in the debug log and
+the status bar.
+
+- **Status read "synced" after a push held by the public-repo warning.** Reporting only —
+  the index was never advanced, so nothing was lost and the next cycle re-staged the
+  note. `hasPendingWork()` now counts staged-but-held work; `onAppHide` uses a separate
+  `hasPublishableWork()` so backgrounding does not start a cycle for a push that cannot
+  land. Mutation-tested.
+- **`decision=identical` did not record the index**, so a device whose bytes already
+  matched the remote re-encrypted and re-pushed them — observed as all 305 notes on a
+  cold-index rejoin. Efficiency only. Mutation-tested.
+
+Suite: **325 tests** (up from 319).
 
 ### Known and accepted for 0.2.0
 
@@ -167,14 +244,19 @@ optimistic:
 - **Changing the repository URL does not rebuild the shadow repo.** Pointing at a
   genuinely different vault is a re-setup, not a settings tweak. See CLAUDE.md.
 
-## Cutting the release
+## Cutting the release — the commands
 
 ```bash
-npm run build
-git add -A && git commit -m "Release <version>"
-git tag 0.2.0              # NO v prefix; must equal manifest.json's version
-git push && git push --tags
+npm run build                        # main.js is gitignored; this IS the release asset
+git switch main && git merge --ff-only <release-branch>
+git push origin main
+
+git tag 0.2.0 <sha>                  # NO v prefix; must equal manifest.json's version
+git push origin 0.2.0
 ```
 
 Then create the GitHub release against that tag, title it the same string, attach the
-three files, and tick "pre-release" for a beta.
+three files, and tick **pre-release** for a beta.
+
+Note the tag is created on an explicit SHA rather than on whatever `HEAD` happens to be,
+so the tag cannot drift if the branch moves between the merge and the tag.

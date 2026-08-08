@@ -198,6 +198,18 @@ function clearIntervalTimer(id: number): void {
 export class SyncEngine {
   private dirty = new Set<string>();
   private deleted = new Set<string>();
+  /**
+   * How much work the last COMPLETED cycle staged but did not publish — currently only
+   * a push held by the public-repo warning.
+   *
+   * Deliberately separate from `dirty`, which is the watcher's hint and is cleared at
+   * the end of every cycle whether or not anything reached the remote. Without this,
+   * declining the warning left the status bar reading "synced just now" while the note
+   * sat unpublished: the work was no longer dirty, so `hasPendingWork` said false.
+   * Found on Android 2026-08-08; the same class as the G3 status fix, because the bar
+   * answers "is everything published?", not "did a cycle run?".
+   */
+  private unpublishedCount = 0;
   private running = false;
   private queued = false;
   private debounceTimer: number | null = null;
@@ -321,8 +333,24 @@ export class SyncEngine {
     );
   }
 
-  /** Is there local work the next cycle would push? Used to avoid pointless cycles. */
+  /**
+   * Is anything still unpublished? This is the question the status bar asks, so it must
+   * include work a cycle staged and then withheld, not only edits the watcher has seen.
+   */
   hasPendingWork(): boolean {
+    return this.dirty.size > 0 || this.deleted.size > 0 || this.unpublishedCount > 0;
+  }
+
+  /**
+   * Work a BACKGROUND push could actually land. Held work does not qualify: the
+   * public-repo warning re-asks only on a user-initiated sync, so a hide-triggered
+   * cycle would re-encrypt the whole changed set and hold it again — real cost at
+   * exactly the moment the WebView freezes, for a push that cannot complete.
+   *
+   * Split out from `hasPendingWork` when that widened to include held work, so the
+   * status gained truth without `onAppHide` gaining pointless work.
+   */
+  private hasPublishableWork(): boolean {
     return this.dirty.size > 0 || this.deleted.size > 0;
   }
 
@@ -748,9 +776,10 @@ export class SyncEngine {
       clearTimer(this.debounceTimer);
       this.debounceTimer = null;
     }
-    // Only start a cycle when there is something to push. Starting one on every app
-    // switch would add hang exposure at exactly the moment the WebView freezes.
-    if (this.running || !this.hasPendingWork()) return;
+    // Only start a cycle when there is something a background push could land. Starting
+    // one on every app switch would add hang exposure at exactly the moment the WebView
+    // freezes, and held work cannot be published without the user present anyway.
+    if (this.running || !this.hasPublishableWork()) return;
     this.deps.log.event("app.hide", { pending: true });
     void this.requestSync("background").catch(() => {
       // The next-launch push of leftovers is the real guarantee. Verified on Android.
@@ -959,6 +988,12 @@ export class SyncEngine {
       });
     }
 
+    // Whatever this cycle did NOT publish is still pending, even though `dirty` is
+    // cleared just below. Recomputed on every completed cycle rather than accumulated,
+    // so reverting an edit — which makes the work simply stop existing — clears it too.
+    // A pushed cycle published everything it staged, hence zero.
+    this.unpublishedCount = outcome.pushed ? 0 : changed.length + deleted.length;
+
     // Cleared either way. These are the watcher's hints, not the record of what is
     // synced; the full-vault scan re-derives both sets from the index next cycle, so a
     // retry does not depend on them surviving.
@@ -1145,6 +1180,20 @@ export class SyncEngine {
     }
 
     if (sameBytes(localBytes, remoteBytes)) {
+      // Byte-identical to the remote IS synced, and the index has to say so. Without
+      // this the note stayed unrecorded, the next full-vault scan reported it changed,
+      // and it was re-encrypted, re-committed and pushed even though the remote already
+      // held identical bytes. Reachable whenever `hasChanged` is true while the bytes
+      // match: a cold index on a joining or recovering device, a note edited back to
+      // the remote's content, or the redundant-work tail the fencing rules accept.
+      // Observed on Android 2026-08-08 — a cold index re-encrypted and re-pushed all
+      // 305 notes that had just come back `identical`.
+      //
+      // Safe for exactly the reason `new-locally` and `remote-wins` are: these bytes
+      // are already on the remote, at the tip this cycle is converging onto. Still
+      // returns false — nothing was applied to the VAULT, which is what the caller
+      // counts. Persisted by the `index.save()` after the loop.
+      await index.setSynced(notePath, localBytes);
       this.deps.log.event("remote.apply", { path: notePath, decision: "identical" });
       return false;
     }

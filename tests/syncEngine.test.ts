@@ -326,6 +326,41 @@ describe("integrating remote changes", () => {
     expect(outcome.pushed).toBe(false);
   });
 
+  /**
+   * The third branch that ends with the vault agreeing with the remote. `new-locally`
+   * and `remote-wins` both recorded the index; `identical` only logged, so the note
+   * stayed unrecorded, the next full-vault scan called it changed, and it was
+   * re-encrypted and pushed even though the remote already held identical bytes.
+   *
+   * Observed on Android 2026-08-08: a device rejoining with a cold index took all 305
+   * notes back as `identical` and then re-encrypted and re-pushed every one of them.
+   * Costs nothing but time and battery — but on a phone that is a full vault re-encrypt.
+   */
+  it("records a note whose bytes already match the remote instead of re-pushing it", async () => {
+    vault.put("mine.md", "mine");
+    await newEngine().runCycle("manual");
+    const base = (await repo.headOid())!;
+    const pushesBefore = repo.pushes;
+
+    // The note arrives from the remote with content this device already holds, and the
+    // index does not know it: a cold index, or the same note created on both devices.
+    vault.put("shared.md", "identical on both sides\n");
+    repo.remote = await makeRemoteCommit({ "shared.md": "identical on both sides\n" }, base);
+
+    const outcome = await newEngine().runCycle("manual");
+
+    expect(vault.text("shared.md"), "the vault is untouched — the bytes already agreed").toBe(
+      "identical on both sides\n"
+    );
+    expect(outcome.changed, "bytes already on the remote are not local work").toBe(0);
+    expect(outcome.pushed).toBe(false);
+    expect(repo.pushes, "a re-push of identical ciphertext is pure waste").toBe(pushesBefore);
+    expect(
+      await index.hasChanged("shared.md", bytes("identical on both sides\n")),
+      "the index must now know this note is synced"
+    ).toBe(false);
+  });
+
   it("STILL pushes a merge result, which the remote does not have", async () => {
     // The other half of the contract: merged and conflict outcomes are genuine local
     // work. Marking those synced would strand them — the whole point of the guard.
@@ -1995,6 +2030,95 @@ describe("public repository warning", () => {
 
     expect(outcome.pushed).toBe(true);
     expect(decoder.decode(await decryptBytes(await repo.readBlob("a.md.gpg"), vaultKey))).toBe("alpha");
+  });
+});
+
+/**
+ * The status bar answers "is everything published?", not "did a cycle run?".
+ *
+ * Found on Android 2026-08-08: declining the public-repo warning left the bar reading
+ * "Obsync: synced just now" while the note was deliberately withheld. The index was
+ * correct — nothing was recorded as synced, and the next cycle retried — so this was a
+ * reporting bug only. The cause was that `hasPendingWork` consulted `dirty`, which
+ * every cycle clears whether or not anything reached the remote, so work could be
+ * unpublished without being dirty.
+ *
+ * Same principle as the G3 locked-status fix, one path further along.
+ */
+describe("status bar truthfulness after a held push", () => {
+  function heldEngine(accept: () => boolean) {
+    return newEngine({
+      checkRepoVisibility: async () => "public",
+      confirmPublicRepo: async () => accept(),
+    });
+  }
+
+  it("reports pending, not synced, when the public-repo warning withheld the push", async () => {
+    const engine = heldEngine(() => false);
+    vault.put("a.md", "alpha");
+
+    await engine.requestSync("manual");
+
+    expect(repo.pushes, "the push really was held").toBe(0);
+    expect(
+      engine.hasPendingWork(),
+      "the note is unpublished, so the bar must read 'changes pending'"
+    ).toBe(true);
+  });
+
+  it("stops reporting pending once the held work is accepted and lands", async () => {
+    let accept = false;
+    const engine = heldEngine(() => accept);
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+    expect(engine.hasPendingWork()).toBe(true);
+
+    accept = true;
+    await engine.requestSync("manual");
+
+    expect(repo.pushes).toBe(1);
+    expect(engine.hasPendingWork(), "everything is published now").toBe(false);
+  });
+
+  it("clears the pending claim when the withheld edit is simply reverted", async () => {
+    // Recomputed per cycle rather than accumulated: work that stops existing is not
+    // pending, and a stale counter would pin the bar to "changes pending" for good.
+    const engine = heldEngine(() => false);
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+    expect(engine.hasPendingWork()).toBe(true);
+
+    vault.files.delete("a.md");
+    await engine.requestSync("manual");
+
+    expect(engine.hasPendingWork()).toBe(false);
+  });
+
+  it("carries the same truth into the locked status the ribbon and bar derive", async () => {
+    const engine = heldEngine(() => false);
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+
+    engine.lock();
+
+    // One predicate feeds all three consumers: the synced case, the idle case, and
+    // `pending` here. They cannot disagree.
+    expect(engine.currentStatus()).toMatchObject({ kind: "locked", pending: true });
+  });
+
+  it("does not start a background push for work it cannot publish", async () => {
+    // Held work is pending but not PUBLISHABLE: the warning re-asks only on a
+    // user-initiated sync, so a hide-triggered cycle would re-encrypt the whole
+    // changed set and hold it again — cost at exactly the moment the WebView freezes.
+    const engine = heldEngine(() => false);
+    vault.put("a.md", "alpha");
+    await engine.requestSync("manual");
+    expect(engine.hasPendingWork()).toBe(true);
+
+    const spy = vi.spyOn(engine, "requestSync");
+    engine.onAppHide();
+
+    expect(spy, "pending must not drag a doomed push into the freeze window").not.toHaveBeenCalled();
   });
 });
 

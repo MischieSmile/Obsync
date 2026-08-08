@@ -1,5 +1,40 @@
 # Obsync — passphrase-encrypted Git sync for Obsidian
 
+## Current status (2026-08-08)
+
+**Version `0.2.0`, ready to tag as a BRAT pre-release.** Both release gates are closed;
+what remains is the manual tag-and-release, listed in `RELEASING.md`.
+
+| | |
+|---|---|
+| Suite | **325 tests**, 15 files (`npm test`); typecheck clean |
+| Desktop | **Verified** — two-vault acceptance run, Obsidian 1.13.4 / Windows 11, 2026-08-07/08 |
+| Android | **Verified** — M2101K6G / Android 16 / Obsidian 1.13.4, smoke test 2026-08-08 |
+| iOS | **Never run.** The reason the release is BRAT-only rather than directory-listed |
+| Gitea / Forgejo | Untested. Nothing is GitHub-specific, but that is reasoning, not a test |
+
+**Where to look for what:**
+- The two acceptance records are the **Desktop acceptance run** and the **Android smoke
+  test** sections. They supersede the original M1/G1 gate text and carry the evidence.
+- **Release gates G1 and G3 are closed**; **G2 (Connect with GitHub) was dropped**, not
+  deferred — its reasoning and evaluation survive under "Connect with GitHub (PARKED)".
+- The user-facing roadmap lives in **README → Not yet built** (iOS, Rekey vault,
+  filename encryption, restore-from-history). Rekey is the one real capability gap: it
+  is the only operation that revokes a leaked vault key.
+
+**Parked deliberately, not forgotten:** Rekey vault, filename encryption, chunked
+commit+push banking (see Phase 3), and `readBase()`'s blob-OID v2.
+
+**Carrying into the first post-release session:** two defects found by the Android smoke
+test were fixed the same day and are **test-covered but not device-verified** — the
+held-push status truth and `decision=identical` recording the index. Both are visible in
+the debug log and the status bar, so re-checking them is cheap.
+
+**The standing lesson this file exists to enforce:** a green desktop build and a green
+suite say nothing about whether the plugin can load on mobile, and neither says anything
+about behaviour a fake adapter is more forgiving than reality about. Both cost a release
+gate once each.
+
 ## What this project is
 
 An Obsidian community plugin that syncs a vault across devices through a Git remote
@@ -121,8 +156,22 @@ decoded string, and skips diff3 if any of base/local/remote is binary, logging
   notes worse to protect a case that barely occurs.
 
 **Size behaviour, measured (20 MB payload):** encrypt 183 ms, decrypt 47 ms, sha256
-27 ms, ciphertext overhead **59 bytes**, no heap blowup. Linear and unremarkable — **no
-size guard is needed for v1**. Two things worth knowing anyway:
+27 ms, no heap blowup. Linear and unremarkable — **no size guard is needed for v1**.
+
+**Ciphertext overhead is NOT flat**, which earlier revisions of this file and the desktop
+acceptance run both stated as a flat 59 bytes. It steps with OpenPGP's packet-length
+encoding (measured across sizes 2026-08-08):
+
+| payload | overhead |
+|---|---|
+| 0 – 190 B | **51 bytes** |
+| 191 B – 64 KiB | **53 bytes** |
+| ≥ 64 KiB | **59 bytes** |
+
+59 was the 20 MB measurement, so it is right only for the top band. Ordinary notes — the
+overwhelmingly common case — carry **51**. Quote the band, not a single number.
+
+Two things worth knowing anyway:
 - **Base snapshots double disk usage for attachments.** Every synced file keeps a full
   plaintext copy under `baseDir`. Negligible for notes; material for a vault with
   gigabytes of media. It leaks nothing new (the vault is already plaintext on disk) but
@@ -305,7 +354,11 @@ battery. Any future work here should shrink the operation, not just trust the fe
   page.** Reading the console while backgrounded silently ends the suspend you are
   trying to measure. Background → wait → foreground → *then* attach.
 
-### KNOWN LIMITATION — long-cycle livelock (found 2026-08-07, NOT fixed)
+### Long-cycle livelock — found 2026-08-07, FIXED the same day
+
+**Kept as the diagnosis, not as an open item.** The fix and its measurements are the
+section immediately below; this half records what the failure looked like and why it was
+mistaken for health, because that is the part a future reader needs.
 
 Measured on a 303-file vault: a full cycle takes **85.8 s**, of which `commitAll` is
 **50.8 s (59 %)**, scan+encrypt+write 11.8 s, push 8.0 s, and the post-push index and
@@ -326,7 +379,7 @@ corruption: left undisturbed the next cycle converges and pushes normally, verif
 A healthy 86 s cycle looked identical to a wedged one under a flat age test, which is
 exactly why three ordinary app-switches produced zero pushes.
 
-## RESOLVED 2026-08-07 — both halves fixed, target met on device
+### The fix — both halves, target met on device (2026-08-07)
 
 **Measurement target: "a 300-note initial sync completes despite an app-switch every
 ~20 s." MET.** On the M2101K6G, a 300-note cycle survived **four** app-switches at cycle
@@ -337,7 +390,7 @@ Secondary target — healthy cycle time "meaningfully down from 86 s" — also m
 session with the instrumentation in place; the earlier 85.8 s figure was a slightly
 smaller vault).
 
-### Phase 1: profile first — and the hypothesis was wrong
+#### Phase 1: profile first — and the hypothesis was wrong
 
 The prior note blamed `commitAll` as 59 % of the cycle but did not say *which part*. The
 standing hypothesis was that staging walked the whole working tree when the hash index
@@ -369,7 +422,7 @@ Two changes, both measured:
 `cycle.commit` now logs `scanned/staged/walkMs/stageMs/commitMs` permanently, so the
 next person profiling does not have to re-derive this.
 
-### Phase 2: progress-aware supersession (checkpoint-as-heartbeat)
+#### Phase 2: progress-aware supersession (checkpoint-as-heartbeat)
 
 `checkpoint()` now records `lastProgressAt`, and long opaque work beats through an
 `onProgress` callback between staging chunks. **Both reapers changed from cycle AGE to
@@ -385,7 +438,7 @@ any real suspend — which is what keeps a frozen cycle reaping promptly on wake
 The fencing invariants are unchanged: never two live cycles, and a superseded cycle
 stops mutating at its next checkpoint.
 
-### Phase 3: banking — considered, NOT built
+#### Phase 3: banking — considered, NOT built
 
 Phases 1+2 met the target on their own, so chunked commit+push was not implemented.
 That is a deliberate omission, not an oversight: partial commits would break the
@@ -815,9 +868,10 @@ than written into existence. Mechanics live in `RELEASING.md`.
 
 ## Release policy
 
-**There is no published release yet, and none ships until every gate below is met.**
-The repository is public with full source and history; that is deliberate and separate
-from releasing.
+**Both gates are now met and `0.2.0` is ready to tag** — see Current status at the top.
+The rule this section established stands for every future release: nothing ships until
+the gates below are met. The repository is public with full source and history; that is
+deliberate and separate from releasing.
 
 The existing `0.1.0` tag is a **historical marker only** — the first desktop build that
 passed a real two-vault acceptance run. It is NOT a release target: no GitHub Release
@@ -833,11 +887,12 @@ that is what BRAT and the directory actually read, a suffix risks tooling that e
 plain semver there, and it would force a second bump to `0.2.0` for nothing. Mechanics
 and the current checklist state are in `RELEASING.md`.
 
-**Remaining before the tag: an Android smoke test on the current bundle.** The staging
-fix, the `applyRemoteContent` index fix, the public-repo probe, the recovery-key-at-
-creation offer and the auto-lock arming fix all landed after the last on-device session.
-None is Android-specific — which is exactly the reasoning the desktop acceptance run
-just disproved.
+~~**Remaining before the tag: an Android smoke test on the current bundle.**~~
+**DISCHARGED 2026-08-08** — see "Android smoke test" below. All five paths that landed
+after the last on-device session were exercised on hardware, plus Reset encryption,
+which turned out to be unverified on Android for the same reason. Two defects were found
+and fixed; both are test-covered but **not device-verified**, and ride on the first
+post-release session.
 
 ## Milestones
 
@@ -986,11 +1041,18 @@ and renumbering G3 to G2 would silently reuse a label that meant something else.
      `hasPendingWork()` rather than added as a new engine status, so no plumbing
      changed. Locked wording came from the earlier truth fix; this added only the
      `obsync-status-pending` / `obsync-status-locked` classes and their styling.
+     **`hasPendingWork()` was widened on 2026-08-08** to cover work a cycle staged and
+     then withheld, which `dirty` alone could not see — same gap, one path further along;
+     see the Android smoke test. The render-time derivation is unchanged, so all three
+     consumers (synced, idle, and `pending` on the locked status) still agree by
+     construction.
      Ribbon: left click still syncs; right click opens a small menu (Sync now, Lock —
      disabled and relabelled while already locked, Copy debug log) so those actions do
      not require the command palette or the settings tab.
    - ~~Every setting verified to actually work.~~ **All four DEVICE-VERIFIED
-     2026-08-07** (M2101K6G / Android 16), with two findings that are NOT yet fixed:
+     2026-08-07** (M2101K6G / Android 16). Two of the four were broken when tested, and
+     **both were fixed the same day** — the detail is kept because the defect class
+     recurred twice more and drove the settings-liveness sweep:
      - **Idle debounce — works, exactly.** Set to 10 s, the cycle fired 10.002 s after
        the edit; set to 120 s, it fired at 120.002 s and nothing fired before.
      - **Safety interval — was reload-only, now FIXED (2026-08-07).** The old
@@ -1168,7 +1230,7 @@ auto-lock, compact, binary support and the password trio all landed after it.
 | # | Step | Verdict |
 |---|---|---|
 | 1 | Fresh install per README; empty vault into empty repo; recovery-key round trip | PASS — zero-refs path and `defaultBranch` fallback both exercised; root commit `9b05dab9`; recovery key round-tripped including reading `0` as `O` |
-| 2 | Populate A: folders, 2 images, a PDF; verify via API | PASS — 7 blobs, ciphertext confirmed, **59-byte overhead exactly** |
+| 2 | Populate A: folders, 2 images, a PDF; verify via API | PASS — 7 blobs, ciphertext confirmed, overhead as expected (recorded here as a flat 59 bytes; corrected 2026-08-08 to the size-dependent table under "Size behaviour") |
 | 3 | Second device joins per README | PASS — B prompted to unlock (not create); all 6 files byte-identical |
 | 4 | Steady state both ways, deletion, debounce coalescing | PASS — `remote.delete applied=true` into `.trash`; **5 rapid edits → exactly 1 commit**, fired 45.4 s after the last edit |
 | 5 | Conflicts, text and binary, both directions | PASS — clean diff3 `decision=merged`; genuine overlap labelled with the **other** device in both directions; binary `reason=binary`, both PNGs byte-exact |
@@ -1252,6 +1314,121 @@ syncing under the previous repo's default branch.
   `unlockLoop` has no attempt cap, so it retried forever, re-running Argon2 each pass
   and saturating the renderer until Obsidian had to be killed. Harmless for real users,
   who have a Cancel button — but worth knowing before any non-interactive prompt ships.
+
+## Android smoke test (2026-08-08) — discharges the pre-tag gate
+
+| | |
+|---|---|
+| Date | 2026-08-08 |
+| Device | Xiaomi **M2101K6G** (Redmi Note 10 Pro, `sweet`), **Android 16 / SDK 36**, LineageOS BP4A.251205.006 |
+| Obsidian | 1.13.4, system WebView Chromium 149.0.7827.114 |
+| Bundle | `main.js` 1,985,452 B, manifest `0.2.0` — **the bundle AS TESTED**; the shipping one is larger because the two fixes below landed after this run |
+| Vault | `/sdcard/ObsyncTest`, 303 files including the 300-note `bulk/` fixture |
+| Remote | a fresh private repo, verified through the GitHub REST API rather than the client's own claims |
+| Peer | `scripts/peer-device.mjs` |
+
+The gate existed because the staging fix, the `applyRemoteContent` index fix, the
+public-repo probe, the recovery-key-at-creation offer and the auto-lock arming fix all
+landed after the last on-device session. **Reset encryption was in that same batch and
+had been missed** — it shipped in `5f8c302` alongside the desktop acceptance run, so it
+was desktop-verified only. It was added to the run.
+
+### Verdict
+
+| # | Path | Verdict |
+|---|---|---|
+| 1 | Bundle loads and runs on Android | PASS |
+| 2 | Fresh mint into an empty repo, 303-note first push | PASS |
+| 3 | Recovery key offered at creation | PASS |
+| 4 | `applyRemoteContent` index fix | PASS |
+| 5 | Conflict-path staging fix | PASS |
+| 6 | Clean diff3 merge | PASS |
+| 7 | Auto-lock arming, firing and disarm | PASS |
+| 8 | Public-repo probe — public / decline / accept / fail-open | PASS, plus one reporting defect |
+| 9 | Reset encryption from a locked session, 305 notes | PASS |
+
+**The load check is the one that justified the gate.** `Buffer`, `require` and `process`
+are all `undefined` in the WebView, so the polyfill and the injected shim are genuinely
+carrying the bundle — the failure mode that bit twice on 2026-08-07 and is invisible to
+both a green desktop build and the unit suite. Pre-ship greps agreed: only
+`require("obsidian")` survives, and all 55 real `Buffer` uses resolve through
+`import_buffer.Buffer`.
+
+The two data-loss-adjacent fixes, stated as the log lines that distinguish them:
+- **Conflict staging: `changed=2 staged=2`.** The desktop bug produced `changed=2
+  staged=1` — conflict file staged, re-encrypted local version vetoed by the
+  `mtimeSeconds`-only stat comparison, note marked synced anyway so nothing retried.
+  Confirmed against decrypted blobs: remote `test.md` held the PHONE's text, the conflict
+  file the peer's, no diff3 markers, conflict file labelled with the other device.
+- **`applyRemoteContent`: `unchanged=304 changed=0`** after pulling a peer note, and the
+  REST API confirming the phone added **no commit**. Before the fix a joining device
+  re-uploaded every note it had just downloaded.
+
+Reset encryption re-encrypted 305 notes from a locked session to a single root commit,
+after which the old passphrase and the old recovery key both failed — and failed at
+**different layers**, which is the split the design calls for: the passphrase at the
+unwrap (`Session key decryption failed`, the re-promptable path), the recovery key at
+note decryption (`Modification detected`).
+
+### Two defects found, both fixed the same day
+
+Both are **test-covered, NOT device-verified** — no second device session was run for
+them. That verification rides on the first post-release session.
+
+1. **Status read "synced" after a held push.** Declining the public-repo warning left the
+   bar reading "Obsync: synced just now" while the note was deliberately withheld. The
+   safety property held — the index was not advanced, and the next cycle re-staged the
+   note — so this was reporting only. Cause: `hasPendingWork()` consulted `dirty`, which
+   every cycle clears whether or not anything reached the remote, so work could be
+   unpublished without being dirty. **Same class as the G3 locked-status fix**, one path
+   further along: the bar answers "is everything published?", not "did a cycle run?".
+   Fixed with an `unpublishedCount` recomputed on every completed cycle — recomputed, not
+   accumulated, so reverting the edit clears it rather than pinning the bar to "pending".
+   `hasPendingWork()` widened for the status; a separate `hasPublishableWork()` keeps
+   `onAppHide` unchanged, because held work cannot be published without the user present
+   and a hide-triggered cycle would re-encrypt the whole set at the exact moment the
+   WebView freezes.
+2. **`decision=identical` did not record the index.** `new-locally` and `remote-wins`
+   both call `setSynced`; `identical` only logged, so a note whose bytes already matched
+   the remote stayed unrecorded, the next full-vault scan called it changed, and it was
+   re-encrypted and pushed despite the remote holding identical bytes. Observed directly:
+   a device rejoining with a cold index took all 305 notes back as `identical`, then
+   re-encrypted and re-pushed every one. Efficiency only — it converges and loses
+   nothing — but on a phone it is a full vault re-encrypt. Fixed by calling `setSynced`
+   there too, safe for exactly the reason the other two branches are: the bytes are
+   already on the remote at the tip being converged onto.
+
+### The finding that was not a bug: a repo replaced under a device
+
+The vault's configured remote had been **deleted and recreated** by the desktop
+acceptance run, which silently repointed the phone at an unrelated vault under the same
+URL. Because `vaultKeyStore.read()` prefers the REMOTE key blob, every unlock attempt was
+unwrapping a *different vault's* `.vault-key.gpg` — both 140 bytes with the same OpenPGP
+header, different salt and ciphertext. **A completely correct passphrase is rejected
+every time, and nothing in the message distinguishes this from a forgotten one.**
+
+This is worth knowing before anyone reaches for Reset encryption in that state, since
+with the wrong repository configured Reset would overwrite it with this device's vault.
+The README troubleshooting entry now carries both causes and how to tell them apart.
+
+**Obsync identifies a vault by the key blob in the repository, not by the URL.** The
+existing "may have been changed on another device" wording covers the symptom; the cause
+here is a repository identity swap rather than a rotation.
+
+### Harness notes for whoever repeats this
+
+- **`adb.exe forward` binds on the WINDOWS loopback**, which WSL2's NAT cannot reach.
+  The CDP driver has to run under Windows `node.exe`, not WSL node.
+- **`document.querySelector(".modal")` returns the first modal in DOM order, not the
+  topmost.** On mobile the settings tab is itself a modal, and it contains the word
+  "passphrase" (the *Change passphrase* action), so loose text matching selects the wrong
+  dialog. The public-repo warning was initially recorded as "did not appear" when it was
+  simply second in the stack, and one careless selector typed a passphrase into the
+  Repository URL field. Match on the `h2` heading, and enumerate `querySelectorAll` before
+  concluding a dialog is absent.
+- The rule from the previous session still holds: **never attach CDP while the app is
+  backgrounded**, and disarm the scheduler (`interval 0`, `debounce 9999`) on any vault
+  you are not actively driving.
 
 ## On-device verification log (two devices)
 
@@ -1359,6 +1536,24 @@ what run. It probes the three auth shapes, prints the server's symref HEAD, and
 exercises: empty-remote fetch (capturing the error shape `isEmptyRemote()` must
 match), first push to a repo with no commits, a second device fetching, and
 non-fast-forward rejection plus recovery. All output is redacted and safe to paste.
+
+`scripts/peer-device.mjs` is a **second device**, for on-device sessions. Same technique
+— bundles `src/` and drives the real `GitRepo` plus `src/crypto` over a filesystem
+DataAdapter — but where the live-remote check exercises the network boundary, this one
+exists to put ciphertext on the remote and read back what the device under test pushed,
+so the device's own reporting is never the thing being trusted. It is deliberately NOT a
+sync engine: no hash index, no base snapshots, no merge path.
+
+```
+GIT_URL=… GIT_TOKEN=… OBSYNC_PASSPHRASE=…   # or OBSYNC_RECOVERY_KEY=OBSY1-…
+node scripts/peer-device.mjs <put|putfile|get|getfile|rm|ls|tip|state> [args] [--dir DIR]
+```
+
+`--dir` reuses a scratch directory so the shadow repo stays warm across invocations.
+This is what creates two-device conflicts: edit on the phone without syncing, `put` a
+competing version here, then sync the phone. Every device session before 2026-08-08
+rebuilt a throwaway version of this and threw it away; it lives in the repo now so the
+next one does not.
 
 `--cleanup` resets the remote to an **empty tree**, not to "no commits": a git server
 refuses to delete the branch its HEAD points at ("refusing to delete the current

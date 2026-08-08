@@ -1,7 +1,15 @@
 node_modules/
+
+# The shipped bundle is a BUILD ARTIFACT, deliberately not tracked: it is produced by
+# `npm run build` and attached to the GitHub release by hand. See RELEASING.md.
 main.js
 *.map
 .DS_Store
+
+# Editor droppings
+.vscode/
+.idea/
+*.swp
 
 # Local test vaults (junk vaults for the acceptance gate)
 tests/testa/

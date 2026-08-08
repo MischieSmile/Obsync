@@ -174,12 +174,15 @@ Use several unrelated words — the diceware style, e.g. `copper lantern drift m
 ember`. That is far stronger than a short password with punctuation substitutions, and
 far easier to type on a phone.
 
-**Save a recovery key straight afterwards.** Once the vault is unlocked, go to
-**Settings → Obsync → Recovery key → Show** and store the result in your password
-manager. It unlocks the vault without the passphrase, so it is exactly as sensitive as
-the passphrase — and it is the difference between a forgotten passphrase being a
-two-minute annoyance and a serious problem. See [If you lose your
+**Save the recovery key when Obsync offers it.** The moment your vault key is created,
+Obsync asks whether you want one — say yes and store it in your password manager. It
+unlocks the vault without the passphrase, so it is exactly as sensitive as the
+passphrase, and it is the difference between a forgotten passphrase being a two-minute
+annoyance and a serious problem. See [If you lose your
 passphrase](#if-you-lose-your-passphrase).
+
+If you decline, the offer does not nag you again — but you can still get the key at any
+time from **Settings → Obsync → Recovery key → Show**.
 
 ### 6. Add your other devices
 
@@ -382,9 +385,14 @@ re-encrypted, old ciphertext force-pushed out of history.
 
 | Platform | Status |
 | --- | --- |
-| Desktop (Windows/macOS/Linux) | Working; verified end to end with a two-vault acceptance run |
-| Android | **Verified on real hardware** — sync, merge, conflicts, history rewrite |
+| Desktop (Windows/macOS/Linux) | Verified end to end with a two-vault acceptance run on Obsidian 1.13.4 / Windows 11 |
+| Android | **Verified on real hardware** — Redmi Note 10 Pro, Android 16, Obsidian 1.13.4: first sync, merge, conflicts, history rewrite, key recovery |
 | iOS | **Not tested.** No known blocker, but nobody has run it |
+
+Verification means a real device syncing a real vault against a real GitHub repository,
+with the results checked against the GitHub API rather than against Obsync's own
+reporting. macOS and Linux are "desktop" — the desktop run was on Windows, and nothing
+in Obsync is OS-specific there, but that is reasoning rather than a test.
 
 Treat iOS as unsupported until someone has actually tried it.
 
@@ -425,8 +433,26 @@ default; the **Default branch** setting is only consulted for a repository with 
 commits yet.
 
 **"Wrong passphrase" on a device that used to work**
-The vault key is shared by every device. If the vault was created with a different
-passphrase, use that one here.
+There are two causes, and they need opposite responses. Check the second before you
+reach for **Reset encryption**, which is irreversible.
+
+1. *The passphrase really did change.* The vault key is shared by every device, so
+   changing the passphrase on one device makes every other device ask again. Use the new
+   one. If you cannot remember it, use your recovery key, then set a new passphrase.
+2. *The repository was replaced underneath the device.* Obsync identifies a vault by the
+   `.vault-key.gpg` file **in the repository**, not by the URL. If that repository was
+   deleted and recreated, or the URL now points somewhere else, your device is trying to
+   unlock a **different vault** — and it will reject a completely correct passphrase,
+   every time, with no way to tell the difference from the message alone.
+
+   **How to recognise it:** open the repository on GitHub and look at the file list. If
+   the note names are not yours, or the repository is nearly empty when your vault is
+   not, this is case 2. Compare the number of `.gpg` files against the number of notes
+   you expect.
+
+   **What to do:** point Obsync back at the correct repository, or restore it. Do **not**
+   run Reset encryption — with the wrong repository configured it would overwrite that
+   repository with this device's copy of the vault.
 
 **The first sync after the device has been idle fails, then works**
 Some phones' DNS takes a moment to come back after idle. Obsync retries once
@@ -441,12 +467,27 @@ access token.**
 
 ## Not yet built
 
-- **iOS** — untested, see above.
-- **Rekey vault** — new vault key, re-encrypt everything, retire the old ciphertext.
-  This is the compromise response, and it is the one gap left: Reset encryption looks
-  similar but keeps only what one device can read, so it recovers rather than revokes.
-- **Filename encryption** — under consideration; see
-  [What the remote can and cannot see](#what-the-remote-can-and-cannot-see).
+Known gaps, listed so you can judge whether `0.2.0` is enough for you. None of these is
+a bug; they are things that do not exist yet.
+
+- **iOS support** — untested, not unsupported-in-principle. Nobody has run it. Most
+  likely to be tackled first, because it is what keeps Obsync out of the community
+  directory.
+- **Rekey vault** — a new vault key, every note re-encrypted, the old ciphertext
+  force-pushed out of history. This is the **compromise response**, and it is the one
+  real capability gap: Reset encryption looks similar but keeps only what one device can
+  read, so it recovers rather than revokes. Deliberately absent rather than
+  present-and-half-working.
+- **Filename encryption** — note titles and folder names are currently plaintext in the
+  repository; see [What the remote can and cannot see](#what-the-remote-can-and-cannot-see).
+  Under consideration behind a setting, because turning it on changes what every other
+  device has to understand.
+- **Restore a note from history** — the repository holds every past version, but Obsync
+  has no UI to browse or restore one. Today it is a manual `git` job against the
+  encrypted repo. Compact history also discards those old versions by design.
+
+Progress on these is not on a schedule. This is a pre-release; the priority is that what
+does exist is correct.
 
 ## Design decisions you may notice
 
